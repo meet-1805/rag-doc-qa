@@ -1,0 +1,1473 @@
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  AlertCircle,
+  Bot,
+  Check,
+  ChevronDown,
+  Copy,
+  Eraser,
+  ExternalLink,
+  FileText,
+  FolderPlus,
+  Loader2,
+  Menu,
+  MessageSquare,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Plus,
+  Send,
+  Sparkles,
+  Sun,
+  Trash2,
+  Upload,
+  User,
+  X,
+} from "lucide-react";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
+
+interface DocumentItem {
+  id: number;
+  filename: string;
+  total_pages: number;
+}
+
+interface ChatSession {
+  id: number;
+  title: string;
+  document_ids: number[];
+  created_at: string;
+  updated_at: string;
+}
+
+interface SourceChunk {
+  document_id?: number;
+  filename?: string;
+  page_number: number;
+  similarity: number;
+  content: string;
+}
+
+interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  sources?: SourceChunk[];
+}
+
+const STARTER_PROMPTS = [
+  "Summarize the main purpose of these sources",
+  "What technologies or methods are used?",
+  "What are the key results or findings?",
+  "List any limitations or future work mentioned",
+];
+
+const SCROLLBAR_CLASS =
+  "[&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-800 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-700";
+
+function linkifyCitations(text: string): string {
+  const withDocCitations = text.replace(
+    /\[([^\[\]]+?\.(?:pdf|docx|pptx))[,·\s-]+p\.\s*(\d+)\]/gi,
+    (_match, filename: string, page: string) => {
+      const cleanName = filename.trim();
+      return `[${cleanName}, p. ${page}](#doc-${encodeURIComponent(cleanName)}::${page})`;
+    }
+  );
+
+  return withDocCitations.replace(/\[p\.\s*[\d,\s\.p]+\]/gi, (match) => {
+    const pages = match.match(/\d+/g) ?? [];
+    return pages.map((p) => `[p. ${p}](#page-${p})`).join(" ");
+  });
+}
+
+export default function Home() {
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
+  const [messagesBySession, setMessagesBySession] = useState<Record<number, ChatMessage[]>>({});
+
+  const [selectedDocIds, setSelectedDocIds] = useState<number[]>([]);
+  const [checkedDocIds, setCheckedDocIds] = useState<number[]>([]);
+  const [viewerDocId, setViewerDocId] = useState<number | null>(null);
+
+  const [editingSessionId, setEditingSessionId] = useState<number | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [showAddSourceModal, setShowAddSourceModal] = useState(false);
+
+  const [question, setQuestion] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const [isDark, setIsDark] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [showPdf, setShowPdf] = useState(false);
+  const [pdfPage, setPdfPage] = useState(1);
+  const [pdfJumpKey, setPdfJumpKey] = useState(0);
+
+  const [pdfWidth, setPdfWidth] = useState(46);
+  const [isResizing, setIsResizing] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const messages = activeSessionId ? messagesBySession[activeSessionId] ?? [] : [];
+
+  const attachedSources = documents.filter((d) => selectedDocIds.includes(d.id));
+  const activeSearchSources = attachedSources.filter((d) => checkedDocIds.includes(d.id));
+  const viewerDoc =
+    attachedSources.find((d) => d.id === viewerDocId) ??
+    attachedSources[0] ??
+    null;
+
+  const canChat = activeSearchSources.length > 0;
+
+  useEffect(() => {
+    setIsDark(document.documentElement.classList.contains("dark"));
+    initializeApp();
+  }, []);
+
+  useEffect(() => {
+    if (!isResizing) return;
+
+    function handleMouseMove(e: MouseEvent) {
+      const pct = ((window.innerWidth - e.clientX) / window.innerWidth) * 100;
+      const clamped = Math.min(65, Math.max(25, pct));
+      setPdfWidth(clamped);
+    }
+
+    function handleMouseUp() {
+      setIsResizing(false);
+    }
+
+    window.addEventListener("mousemove", handleMouseMove);
+    window.addEventListener("mouseup", handleMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", handleMouseMove);
+      window.removeEventListener("mouseup", handleMouseUp);
+    };
+  }, [isResizing]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, isLoading]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [question]);
+
+  async function initializeApp() {
+    try {
+      const [docsRes, sessionsRes] = await Promise.all([
+        fetch(`${API_BASE}/documents`),
+        fetch(`${API_BASE}/sessions`),
+      ]);
+      if (!docsRes.ok) throw new Error("Failed to load documents.");
+
+      const docsData = await docsRes.json();
+      const loadedDocs: DocumentItem[] = docsData.documents ?? [];
+      setDocuments(loadedDocs);
+
+      const sessionsData = sessionsRes.ok ? await sessionsRes.json() : { sessions: [] };
+      const loadedSessions: ChatSession[] = sessionsData.sessions ?? [];
+      setSessions(loadedSessions);
+
+      if (loadedSessions.length > 0) {
+        const first = loadedSessions[0];
+        setActiveSessionId(first.id);
+        setSelectedDocIds(first.document_ids);
+        setCheckedDocIds(first.document_ids);
+        if (first.document_ids.length > 0) setViewerDocId(first.document_ids[0]);
+        loadSessionMessages(first.id);
+      } else {
+        setSelectedDocIds([]);
+        setCheckedDocIds([]);
+        setViewerDocId(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not connect to backend.");
+    }
+  }
+
+  async function loadSessionMessages(sessionId: number) {
+    try {
+      const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setMessagesBySession((prev) => ({
+        ...prev,
+        [sessionId]: data.messages ?? [],
+      }));
+    } catch {
+      // Fail silently
+    }
+  }
+
+  function toggleTheme() {
+    const nextDark = !isDark;
+    setIsDark(nextDark);
+    document.documentElement.classList.toggle("dark", nextDark);
+    try {
+      localStorage.setItem("theme", nextDark ? "dark" : "light");
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  async function createNewChat(docIdsOverride?: number[], openSourcePicker = false) {
+    setError(null);
+    const ids = docIdsOverride ?? [];
+    try {
+      const res = await fetch(`${API_BASE}/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "New Chat", document_ids: ids }),
+      });
+      if (!res.ok) throw new Error("Failed to create new chat.");
+      const data = await res.json();
+      const created: ChatSession = data.session;
+      setSessions((prev) => [created, ...prev]);
+      setActiveSessionId(created.id);
+      setSelectedDocIds(created.document_ids);
+      setCheckedDocIds(created.document_ids);
+      setViewerDocId(created.document_ids[0] ?? null);
+      setShowPdf(false);
+      setMessagesBySession((prev) => ({ ...prev, [created.id]: [] }));
+      setSidebarOpen(false);
+      if (openSourcePicker) setShowAddSourceModal(true);
+      return created;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error creating chat.");
+      return null;
+    }
+  }
+
+  function selectSession(session: ChatSession) {
+    setActiveSessionId(session.id);
+    setSelectedDocIds(session.document_ids);
+    setCheckedDocIds(session.document_ids);
+    setViewerDocId(session.document_ids[0] ?? null);
+    if (session.document_ids.length === 0) setShowPdf(false);
+    loadSessionMessages(session.id);
+    setSidebarOpen(false);
+  }
+
+  function startRename(session: ChatSession, e: React.MouseEvent) {
+    e.stopPropagation();
+    setEditingSessionId(session.id);
+    setEditingTitle(session.title);
+  }
+
+  async function commitRename(sessionId: number) {
+    const trimmed = editingTitle.trim();
+    setEditingSessionId(null);
+    if (!trimmed) return;
+
+    try {
+      const res = await fetch(`${API_BASE}/sessions/${sessionId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? data.session : s))
+      );
+    } catch {
+      // Ignore rename failure
+    }
+  }
+
+  async function handleDeleteSession(sessionId: number, e: React.MouseEvent) {
+    e.stopPropagation();
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/sessions/${sessionId}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) throw new Error("Failed to delete chat.");
+
+      setSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== sessionId);
+        if (activeSessionId === sessionId) {
+          const next = remaining[0] ?? null;
+          setActiveSessionId(next?.id ?? null);
+          if (next) {
+            setSelectedDocIds(next.document_ids);
+            setCheckedDocIds(next.document_ids);
+            setViewerDocId(next.document_ids[0] ?? null);
+            loadSessionMessages(next.id);
+          } else {
+            setSelectedDocIds([]);
+            setCheckedDocIds([]);
+            setViewerDocId(null);
+            setShowPdf(false);
+          }
+        }
+        return remaining;
+      });
+      setMessagesBySession((prev) => {
+        const updated = { ...prev };
+        delete updated[sessionId];
+        return updated;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error deleting chat.");
+    }
+  }
+
+  async function persistSelectedDocIds(nextIds: number[], targetSessionId?: number) {
+    setSelectedDocIds(nextIds);
+    const sid = targetSessionId ?? activeSessionId;
+    if (!sid) return;
+    try {
+      const res = await fetch(`${API_BASE}/sessions/${sid}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ document_ids: nextIds }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? data.session : s))
+      );
+    } catch {
+      // Keep local selection
+    }
+  }
+
+  async function toggleDocInActiveChat(docId: number) {
+    let sid = activeSessionId;
+    if (!sid) {
+      const created = await createNewChat([docId], false);
+      if (created) setViewerDocId(docId);
+      return;
+    }
+
+    const exists = selectedDocIds.includes(docId);
+    const nextIds = exists
+      ? selectedDocIds.filter((id) => id !== docId)
+      : [...selectedDocIds, docId];
+
+    setCheckedDocIds((prev) =>
+      exists ? prev.filter((id) => id !== docId) : prev.includes(docId) ? prev : [...prev, docId]
+    );
+
+    await persistSelectedDocIds(nextIds, sid);
+
+    if (exists && viewerDocId === docId) {
+      setViewerDocId(nextIds[0] ?? null);
+      if (nextIds.length === 0) setShowPdf(false);
+    } else if (!exists) {
+      setViewerDocId(docId);
+    }
+  }
+
+  function toggleSourceChecked(docId: number, e: React.MouseEvent) {
+    e.stopPropagation();
+    setCheckedDocIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId]
+    );
+  }
+
+  function checkAllSources() {
+    setCheckedDocIds(attachedSources.map((d) => d.id));
+  }
+
+  function uncheckAllSources() {
+    setCheckedDocIds([]);
+  }
+
+  function removeSourceFromChat(docId: number, e: React.MouseEvent) {
+    e.stopPropagation();
+    const nextIds = selectedDocIds.filter((id) => id !== docId);
+    setCheckedDocIds((prev) => prev.filter((id) => id !== docId));
+    persistSelectedDocIds(nextIds);
+    if (viewerDocId === docId) {
+      setViewerDocId(nextIds[0] ?? null);
+      if (nextIds.length === 0) setShowPdf(false);
+    }
+  }
+
+  function jumpToPage(page: number, docId?: number) {
+    if (docId) setViewerDocId(docId);
+    else if (attachedSources.length > 0 && !viewerDocId) setViewerDocId(attachedSources[0].id);
+    setPdfPage(page);
+    setPdfJumpKey((k) => k + 1);
+    setShowPdf(true);
+  }
+
+  function jumpToDocByName(filename: string, page: number) {
+    const match = attachedSources.find(
+      (d) => d.filename.toLowerCase() === filename.toLowerCase()
+    );
+    const fallback = documents.find(
+      (d) => d.filename.toLowerCase() === filename.toLowerCase()
+    );
+    jumpToPage(page, match?.id ?? fallback?.id);
+  }
+
+  async function uploadFile(file: File) {
+    if (!/\.(pdf|docx|pptx)$/i.test(file.name)) {
+      setError("Only PDF, DOCX, and PPTX files are supported.");
+      return;
+    }
+
+    setIsUploading(true);
+    setError(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+
+      const res = await fetch(`${API_BASE}/documents/upload`, {
+        method: "POST",
+        body: formData,
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Upload failed.");
+
+      const newDoc: DocumentItem = {
+        id: data.document_id,
+        filename: data.filename,
+        total_pages: data.total_pages_with_text,
+      };
+
+      setDocuments((prev) => [newDoc, ...prev]);
+
+      if (!activeSessionId) {
+        await createNewChat([newDoc.id], false);
+      } else {
+        const nextIds = selectedDocIds.includes(newDoc.id)
+          ? selectedDocIds
+          : [...selectedDocIds, newDoc.id];
+        setCheckedDocIds((prev) =>
+          prev.includes(newDoc.id) ? prev : [...prev, newDoc.id]
+        );
+        await persistSelectedDocIds(nextIds, activeSessionId);
+      }
+      setViewerDocId(newDoc.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error uploading document.");
+    } finally {
+      setIsUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (file) uploadFile(file);
+  }
+
+  function handleDragOver(e: React.DragEvent) {
+    e.preventDefault();
+    setIsDragging(true);
+  }
+
+  function handleDragLeave(e: React.DragEvent) {
+    e.preventDefault();
+    setIsDragging(false);
+  }
+
+  function handleDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) uploadFile(file);
+  }
+
+  async function handleDeleteDocGlobally(docId: number, e: React.MouseEvent) {
+    e.stopPropagation();
+    setError(null);
+
+    try {
+      const res = await fetch(`${API_BASE}/documents/${docId}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.detail || "Failed to delete document.");
+      }
+
+      setDocuments((prev) => prev.filter((d) => d.id !== docId));
+      setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
+      setCheckedDocIds((prev) => prev.filter((id) => id !== docId));
+      setSessions((prev) =>
+        prev.map((s) => ({
+          ...s,
+          document_ids: s.document_ids.filter((id) => id !== docId),
+        }))
+      );
+      if (viewerDocId === docId) {
+        setViewerDocId(null);
+        setShowPdf(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error deleting document.");
+    }
+  }
+
+  async function handleClearChat() {
+    if (!activeSessionId || messages.length === 0) return;
+    setError(null);
+
+    try {
+      const res = await fetch(`${API_BASE}/sessions/${activeSessionId}/messages`, {
+        method: "DELETE",
+      });
+      if (!res.ok) throw new Error("Failed to clear chat history.");
+      setMessagesBySession((prev) => ({
+        ...prev,
+        [activeSessionId]: [],
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error clearing chat.");
+    }
+  }
+
+  async function submitQuestion(rawQuestion: string) {
+    const trimmed = rawQuestion.trim();
+    if (!trimmed || !canChat || isLoading) return;
+
+    setError(null);
+    setQuestion("");
+
+    let sessionId = activeSessionId;
+    if (!sessionId) {
+      const created = await createNewChat(selectedDocIds, false);
+      if (!created) return;
+      sessionId = created.id;
+    }
+
+    const dynamicTopK = Math.min(10, Math.max(6, activeSearchSources.length * 2));
+
+    setMessagesBySession((prev) => ({
+      ...prev,
+      [sessionId!]: [...(prev[sessionId!] ?? []), { role: "user", text: trimmed }],
+    }));
+
+    setIsLoading(true);
+
+    const updateAssistant = (updater: (msg: ChatMessage) => ChatMessage) => {
+      setMessagesBySession((prev) => {
+        const list = [...(prev[sessionId!] ?? [])];
+        const lastIdx = list.length - 1;
+        if (lastIdx < 0 || list[lastIdx].role !== "assistant") {
+          list.push(updater({ role: "assistant", text: "", sources: [] }));
+        } else {
+          list[lastIdx] = updater(list[lastIdx]);
+        }
+        return { ...prev, [sessionId!]: list };
+      });
+    };
+
+    try {
+      const res = await fetch(`${API_BASE}/chat/ask/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          document_ids: activeSearchSources.map((d) => d.id),
+          question: trimmed,
+          top_k: dynamicTopK,
+          min_similarity: 0.25,
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        throw new Error("Streaming request failed.");
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const rawEvents = buffer.split("\n\n");
+        buffer = rawEvents.pop() ?? "";
+
+        for (const rawEvent of rawEvents) {
+          const lines = rawEvent.split("\n");
+          const eventLine = lines.find((l) => l.startsWith("event:"));
+          const dataLine = lines.find((l) => l.startsWith("data:"));
+          if (!eventLine || !dataLine) continue;
+
+          const eventName = eventLine.replace("event:", "").trim();
+          const payload = JSON.parse(dataLine.replace("data:", "").trim());
+
+          if (eventName === "sources") {
+            setIsLoading(false);
+            updateAssistant((msg) => ({ ...msg, sources: payload.sources ?? [] }));
+          } else if (eventName === "token") {
+            setIsLoading(false);
+            updateAssistant((msg) => ({ ...msg, text: msg.text + payload.text }));
+          } else if (eventName === "title") {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === payload.session_id ? { ...s, title: payload.title } : s
+              )
+            );
+          } else if (eventName === "error") {
+            throw new Error(payload.message || "Streaming error.");
+          }
+        }
+      }
+    } catch (err) {
+      const errorText =
+        err instanceof Error ? err.message : "Something went wrong. Please try again.";
+      updateAssistant((msg) => ({
+        ...msg,
+        text: msg.text ? `${msg.text}\n\nError: ${errorText}` : `Error: ${errorText}`,
+      }));
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  function handleAsk(e: React.FormEvent) {
+    e.preventDefault();
+    submitQuestion(question);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submitQuestion(question);
+    }
+  }
+
+  async function handleCopy(text: string, idx: number) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx(null), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  }
+
+  return (
+    <div
+      className={`flex h-dvh w-full bg-zinc-50 text-zinc-900 dark:bg-[#09090b] dark:text-zinc-100 overflow-hidden transition-colors duration-200 ${
+        isResizing ? "select-none cursor-col-resize" : ""
+      }`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,.docx,.pptx"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+
+      {isDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-blue-500 bg-white/95 dark:bg-zinc-900/95 px-10 py-8 shadow-2xl">
+            <Upload className="h-8 w-8 text-blue-500 dark:text-blue-400" />
+            <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+              Drop PDF, DOCX, or PPTX to add it to this chat
+            </p>
+          </div>
+        </div>
+      )}
+
+      {showAddSourceModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+          onClick={() => setShowAddSourceModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] shadow-2xl overflow-hidden flex flex-col max-h-[80vh]"
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Manage sources for this chat
+                </h2>
+                <p className="text-[11px] text-zinc-500 mt-0.5 truncate max-w-xs">
+                  {activeSession ? activeSession.title : "New Chat"}
+                </p>
+              </div>
+              <button
+                onClick={() => setShowAddSourceModal(false)}
+                aria-label="Close modal"
+                className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-zinc-200 dark:border-zinc-800">
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isUploading}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-blue-300 dark:border-blue-500/40 bg-blue-50/50 dark:bg-blue-500/10 hover:bg-blue-50 dark:hover:bg-blue-500/15 disabled:opacity-50 px-4 py-3 text-xs font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
+              >
+                {isUploading ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Uploading &amp; indexing document...</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-4 w-4" />
+                    <span>Upload new PDF, DOCX, or PPTX</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="px-5 pt-3 pb-1 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                Your Library ({documents.length})
+              </span>
+              <span className="text-[11px] text-zinc-500">
+                {attachedSources.length} added
+              </span>
+            </div>
+
+            <div className={`flex-1 overflow-y-auto px-4 pb-4 space-y-1.5 ${SCROLLBAR_CLASS}`}>
+              {documents.length === 0 ? (
+                <p className="py-8 text-center text-xs text-zinc-500">
+                  No documents uploaded yet. Upload one above to get started.
+                </p>
+              ) : (
+                documents.map((doc) => {
+                  const isAdded = selectedDocIds.includes(doc.id);
+                  return (
+                    <div
+                      key={doc.id}
+                      onClick={() => toggleDocInActiveChat(doc.id)}
+                      className={`group flex items-center gap-3 rounded-xl px-3 py-2.5 cursor-pointer border transition ${
+                        isAdded
+                          ? "bg-blue-50 border-blue-200 dark:bg-blue-500/10 dark:border-blue-500/30"
+                          : "border-zinc-200/70 dark:border-zinc-800/80 hover:bg-zinc-50 dark:hover:bg-zinc-900"
+                      }`}
+                    >
+                      <div
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition ${
+                          isAdded
+                            ? "bg-blue-600 border-blue-600 text-white"
+                            : "border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                        }`}
+                      >
+                        {isAdded && <Check className="h-3.5 w-3.5" />}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                          {doc.filename}
+                        </p>
+                        <p className="text-[10px] text-zinc-500">{doc.total_pages} pages</p>
+                      </div>
+
+                      <span
+                        className={`text-[10px] font-medium px-2 py-0.5 rounded-full shrink-0 ${
+                          isAdded
+                            ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
+                            : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
+                        }`}
+                      >
+                        {isAdded ? "Added" : "Add"}
+                      </span>
+
+                      <button
+                        onClick={(e) => handleDeleteDocGlobally(doc.id, e)}
+                        title="Delete document from library permanently"
+                        className="rounded-md p-1.5 text-zinc-400 hover:bg-red-500/10 hover:text-red-500 transition cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 flex justify-end">
+              <button
+                onClick={() => setShowAddSourceModal(false)}
+                className="rounded-lg bg-blue-600 hover:bg-blue-500 px-4 py-1.5 text-xs font-medium text-white transition cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/50 backdrop-blur-xs lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-72 shrink-0 border-r border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0d0d10] flex flex-col overflow-hidden transform transition-all duration-200 ease-in-out lg:static lg:translate-x-0 ${
+          sidebarOpen ? "translate-x-0 shadow-2xl" : "-translate-x-full"
+        } ${sidebarCollapsed ? "lg:w-0 lg:border-r-0" : "lg:w-72"}`}
+      >
+        <div className="flex items-center justify-between px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800/60 min-w-72">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-linear-to-br from-blue-500 to-indigo-600 shadow-sm">
+              <Sparkles className="h-4 w-4 text-white" />
+            </div>
+            <div>
+              <h1 className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-white">
+                RAG Doc Q&amp;A
+              </h1>
+              <p className="text-[11px] text-zinc-500">Gemini · pgvector</p>
+            </div>
+          </div>
+
+          <button
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close sidebar"
+            className="lg:hidden rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="p-3 border-b border-zinc-200 dark:border-zinc-800/60 min-w-72">
+          <button
+            onClick={() => createNewChat([], true)}
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 px-3 py-2 text-xs font-medium text-white shadow-sm transition cursor-pointer"
+          >
+            <Plus className="h-4 w-4" />
+            <span>New Chat</span>
+          </button>
+        </div>
+
+        <div className="flex flex-col flex-1 min-h-0 min-w-72">
+          <div className="px-4 pt-3 pb-1.5 flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              Chats
+            </span>
+            <span className="rounded-full bg-zinc-100 dark:bg-zinc-800/80 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
+              {sessions.length}
+            </span>
+          </div>
+
+          <div className={`flex-1 overflow-y-auto px-3 pb-2 space-y-1 ${SCROLLBAR_CLASS}`}>
+            {sessions.length === 0 ? (
+              <p className="px-2 py-3 text-center text-[11px] text-zinc-500">
+                Click <strong>+ New Chat</strong> to start an isolated notebook.
+              </p>
+            ) : (
+              sessions.map((session) => {
+                const isActive = session.id === activeSessionId;
+                const isEditing = session.id === editingSessionId;
+                return (
+                  <div
+                    key={session.id}
+                    onClick={() => !isEditing && selectSession(session)}
+                    className={`group flex items-center gap-2 rounded-lg px-2.5 py-2 cursor-pointer transition border ${
+                      isActive
+                        ? "bg-blue-50 border-blue-200 text-blue-900 dark:bg-zinc-800/80 dark:border-zinc-700/80 dark:text-white"
+                        : "border-transparent text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    <MessageSquare
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        isActive ? "text-blue-600 dark:text-blue-400" : "text-zinc-400"
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingTitle}
+                          onChange={(e) => setEditingTitle(e.target.value)}
+                          onBlur={() => commitRename(session.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") commitRename(session.id);
+                            if (e.key === "Escape") setEditingSessionId(null);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-full rounded bg-white dark:bg-zinc-950 border border-blue-500 px-1.5 py-0.5 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                        />
+                      ) : (
+                        <>
+                          <p className="truncate text-xs font-medium">{session.title}</p>
+                          <p className="text-[10px] text-zinc-500">
+                            {session.document_ids.length} source
+                            {session.document_ids.length === 1 ? "" : "s"}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                    {!isEditing && (
+                      <div className="flex items-center gap-0.5 lg:opacity-0 lg:group-hover:opacity-100 transition">
+                        <button
+                          onClick={(e) => startRename(session, e)}
+                          title="Rename chat"
+                          className="rounded-md p-1 text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-700 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          onClick={(e) => handleDeleteSession(session.id, e)}
+                          title="Delete chat"
+                          className="rounded-md p-1 text-zinc-400 hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-col max-h-[45%] border-t border-zinc-200 dark:border-zinc-800/70 min-w-72">
+          <div className="px-4 pt-3 pb-1.5 flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 truncate">
+              Sources ({activeSearchSources.length}/{attachedSources.length})
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {attachedSources.length > 1 && (
+                <div className="flex items-center gap-1 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={checkAllSources}
+                    className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    All
+                  </button>
+                  <span className="text-zinc-300 dark:text-zinc-700">|</span>
+                  <button
+                    type="button"
+                    onClick={uncheckAllSources}
+                    className="text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:underline cursor-pointer"
+                  >
+                    None
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAddSourceModal(true)}
+                className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/15 hover:bg-blue-100 dark:hover:bg-blue-500/25 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
+              >
+                <FolderPlus className="h-3 w-3" />
+                <span>Add</span>
+              </button>
+            </div>
+          </div>
+
+          <div className={`overflow-y-auto px-3 pb-3 space-y-1 ${SCROLLBAR_CLASS}`}>
+            {attachedSources.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowAddSourceModal(true)}
+                className="w-full my-1 rounded-lg border border-dashed border-zinc-300 dark:border-zinc-800 hover:border-blue-400 dark:hover:border-blue-500/50 p-3 text-center transition cursor-pointer"
+              >
+                <FolderPlus className="mx-auto h-4 w-4 text-zinc-400 dark:text-zinc-500 mb-1" />
+                <p className="text-[11px] text-zinc-500">
+                  No sources in this chat yet.
+                </p>
+                <p className="text-[10px] font-medium text-blue-600 dark:text-blue-400 mt-0.5">
+                  Click to add or upload documents
+                </p>
+              </button>
+            ) : (
+              attachedSources.map((doc) => {
+                const isChecked = checkedDocIds.includes(doc.id);
+                const isViewing = viewerDoc?.id === doc.id && showPdf;
+                return (
+                  <div
+                    key={doc.id}
+                    onClick={() => jumpToPage(1, doc.id)}
+                    className={`group flex items-center gap-2 rounded-lg px-2.5 py-2 cursor-pointer transition border ${
+                      isViewing
+                        ? "bg-blue-50 border-blue-200 text-blue-900 dark:bg-zinc-800/70 dark:border-zinc-700 dark:text-zinc-100"
+                        : isChecked
+                        ? "border-transparent text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                        : "border-transparent text-zinc-400 hover:bg-zinc-100 dark:text-zinc-500 dark:hover:bg-zinc-900"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() => {}}
+                      onClick={(e) => toggleSourceChecked(doc.id, e)}
+                      aria-label={`Use ${doc.filename} in chat`}
+                      className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600 cursor-pointer"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className={`truncate text-xs font-medium ${!isChecked ? "line-through opacity-70" : ""}`}>
+                        {doc.filename}
+                      </p>
+                      <p className="text-[10px] text-zinc-500">{doc.total_pages} pages</p>
+                    </div>
+                    <button
+                      onClick={(e) => removeSourceFromChat(doc.id, e)}
+                      title="Remove from this chat"
+                      className="lg:opacity-0 lg:group-hover:opacity-100 rounded-md p-1 text-zinc-400 hover:bg-zinc-200/80 dark:hover:bg-zinc-700 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </aside>
+
+      <main className="flex-1 flex flex-col min-w-0 bg-zinc-50 dark:bg-[#09090b]">
+        <header className="h-14 shrink-0 border-b border-zinc-200 dark:border-zinc-800/80 bg-white/80 dark:bg-[#09090b]/80 backdrop-blur px-3 sm:px-6 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open menu"
+              className="lg:hidden shrink-0 rounded-md p-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+
+            <button
+              onClick={() => setSidebarCollapsed((c) => !c)}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              className="hidden lg:flex shrink-0 rounded-md p-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="h-4 w-4" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4" />
+              )}
+            </button>
+
+            <MessageSquare className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400 hidden sm:block" />
+            <p className="text-xs sm:text-sm font-medium text-zinc-800 dark:text-zinc-200 truncate">
+              {activeSession ? activeSession.title : "New Chat"}
+            </p>
+            <button
+              onClick={() => setShowAddSourceModal(true)}
+              className="hidden md:inline-flex shrink-0 items-center gap-1 rounded-full border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 px-2.5 py-0.5 text-[11px] text-zinc-600 dark:text-zinc-400 transition cursor-pointer"
+            >
+              <span>
+                {activeSearchSources.length} of {attachedSources.length} active
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              onClick={toggleTheme}
+              aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
+              title={isDark ? "Switch to light theme" : "Switch to dark theme"}
+              className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition cursor-pointer"
+            >
+              {isDark ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
+            </button>
+
+            {viewerDoc && (
+              <button
+                onClick={() => setShowPdf((v) => !v)}
+                className="flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 hover:bg-zinc-100 dark:hover:bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-700 dark:text-zinc-300 transition cursor-pointer"
+              >
+                {showPdf ? (
+                  <>
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Hide Doc</span>
+                  </>
+                ) : (
+                  <>
+                    <PanelRightOpen className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">View Doc</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {activeSessionId && messages.length > 0 && (
+              <button
+                onClick={handleClearChat}
+                title="Clear chat"
+                className="flex items-center gap-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 hover:bg-zinc-100 dark:hover:bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 transition cursor-pointer"
+              >
+                <Eraser className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Clear</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        {error && (
+          <div className="mx-3 sm:mx-6 mt-3 flex items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="h-4 w-4 shrink-0 text-red-500 dark:text-red-400" />
+              <span className="truncate">{error}</span>
+            </div>
+            <button
+              onClick={() => setError(null)}
+              className="text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-200 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className={`flex-1 overflow-y-auto px-3 sm:px-6 py-4 sm:py-6 ${SCROLLBAR_CLASS}`}>
+          <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6">
+            {messages.length === 0 && !isLoading && (
+              <div className="flex flex-col items-center justify-center py-10 sm:py-16 text-center px-2">
+                <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xs">
+                  {attachedSources.length > 0 ? (
+                    <Sparkles className="h-6 w-6 text-blue-600 dark:text-blue-400" />
+                  ) : (
+                    <FolderPlus className="h-6 w-6 text-zinc-400 dark:text-zinc-500" />
+                  )}
+                </div>
+
+                {attachedSources.length === 0 ? (
+                  <>
+                    <h2 className="text-base sm:text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                      Add sources to this chat
+                    </h2>
+                    <p className="mt-1.5 max-w-sm text-xs text-zinc-500 dark:text-zinc-400">
+                      Each chat is isolated to its own documents. Upload a PDF, DOCX, or PPTX, or pick from your library.
+                    </p>
+                    <button
+                      onClick={() => setShowAddSourceModal(true)}
+                      className="mt-5 flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 px-4 py-2 text-sm font-medium text-white transition cursor-pointer"
+                    >
+                      <FolderPlus className="h-4 w-4" />
+                      <span>Add sources</span>
+                    </button>
+                  </>
+                ) : activeSearchSources.length === 0 ? (
+                  <>
+                    <h2 className="text-base sm:text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                      Check at least one source
+                    </h2>
+                    <p className="mt-1.5 max-w-sm text-xs text-zinc-500 dark:text-zinc-400">
+                      Use the checkboxes under Sources in the sidebar to choose which documents to search.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <h2 className="text-base sm:text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                      Ask anything across {activeSearchSources.length} checked source
+                      {activeSearchSources.length === 1 ? "" : "s"}
+                    </h2>
+                    <p className="mt-1.5 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
+                      Ask single questions or paste an entire quiz—each question is retrieved and answered individually.
+                    </p>
+
+                    <div className="mt-6 grid w-full max-w-xl grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {STARTER_PROMPTS.map((prompt) => (
+                        <button
+                          key={prompt}
+                          onClick={() => submitQuestion(prompt)}
+                          className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 hover:border-blue-300 dark:hover:border-zinc-700 hover:bg-blue-50/40 dark:hover:bg-zinc-900 px-4 py-3 text-left text-xs text-zinc-700 dark:text-zinc-300 shadow-xs transition cursor-pointer"
+                        >
+                          {prompt}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {messages.map((msg, idx) => (
+              <div
+                key={idx}
+                className={`flex gap-2.5 sm:gap-3 ${
+                  msg.role === "user" ? "justify-end" : "justify-start"
+                }`}
+              >
+                {msg.role === "assistant" && (
+                  <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                    <Bot className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                  </div>
+                )}
+
+                {msg.role === "user" ? (
+                  <div className="max-w-[85%] sm:max-w-xl rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed text-white shadow-sm whitespace-pre-wrap wrap-break-word">
+                    {msg.text}
+                  </div>
+                ) : (
+                  <div className="group relative max-w-[95%] sm:max-w-2xl flex-1 min-w-0 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-3.5 sm:px-4 py-3 sm:py-3.5 text-zinc-800 dark:text-zinc-200 shadow-xs overflow-x-auto">
+                    <button
+                      onClick={() => handleCopy(msg.text, idx)}
+                      title="Copy answer"
+                      className="absolute right-2 top-2 sm:opacity-0 sm:group-hover:opacity-100 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer"
+                    >
+                      {copiedIdx === idx ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+
+                    <div className="pr-6 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        components={{
+                          a: ({ href, children }) => {
+                            if (href && href.startsWith("#doc-")) {
+                              const raw = href.replace("#doc-", "");
+                              const [encodedName, pageStr] = raw.split("::");
+                              const docName = decodeURIComponent(encodedName);
+                              const pageNum = parseInt(pageStr, 10);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToDocByName(docName, pageNum)}
+                                  className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                                >
+                                  {children}
+                                </button>
+                              );
+                            }
+                            if (href && href.startsWith("#page-")) {
+                              const pageNum = parseInt(href.replace("#page-", ""), 10);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToPage(pageNum)}
+                                  className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                                >
+                                  {children}
+                                </button>
+                              );
+                            }
+                            return (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-blue-600 dark:text-blue-400 underline hover:text-blue-500 dark:hover:text-blue-300"
+                              >
+                                {children}
+                              </a>
+                            );
+                          },
+                        }}
+                      >
+                        {linkifyCitations(msg.text)}
+                      </ReactMarkdown>
+                    </div>
+
+                    {msg.sources && msg.sources.length > 0 && (
+                      <details className="mt-3.5 pt-2.5 border-t border-zinc-200 dark:border-zinc-800/80 group/sources">
+                        <summary className="flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer select-none list-none">
+                          <ChevronDown className="h-3.5 w-3.5 transition-transform group-open/sources:rotate-180" />
+                          <span>Sources ({msg.sources.length} excerpts)</span>
+                        </summary>
+                        <div className="mt-2.5 space-y-2">
+                          {msg.sources.map((src, sIdx) => {
+                            const pct = Math.max(0, Math.min(100, Math.round(src.similarity * 100)));
+                            return (
+                              <div
+                                key={sIdx}
+                                className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/70 p-3 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => jumpToPage(src.page_number, src.document_id)}
+                                    className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
+                                  >
+                                    {src.filename ? `${src.filename} · ` : ""}Page {src.page_number}
+                                  </button>
+                                  <div className="flex items-center gap-2">
+                                    <div className="h-1.5 w-14 sm:w-16 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                                      <div
+                                        className="h-full rounded-full bg-emerald-500"
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                    <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                                      {pct}% match
+                                    </span>
+                                  </div>
+                                </div>
+                                <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed whitespace-pre-wrap line-clamp-4">
+                                  {src.content}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                )}
+
+                {msg.role === "user" && (
+                  <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-600/20">
+                    <User className="h-4 w-4 text-blue-600 dark:text-blue-300" />
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {isLoading && (
+              <div className="flex gap-2.5 sm:gap-3 justify-start">
+                <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                  <Bot className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                </div>
+                <div className="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-4 py-3 text-xs text-zinc-500 shadow-xs">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
+                  <span>Analyzing question(s) &amp; searching sources...</span>
+                </div>
+              </div>
+            )}
+
+            <div ref={chatEndRef} />
+          </div>
+        </div>
+
+        <div className="shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#09090b] px-3 sm:px-6 py-3 sm:py-4">
+          <form onSubmit={handleAsk} className="mx-auto max-w-3xl relative flex items-end">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={handleKeyDown}
+              disabled={!canChat || isLoading}
+              placeholder={
+                attachedSources.length === 0
+                  ? "Add at least one source to start chatting..."
+                  : activeSearchSources.length > 0
+                  ? `Ask or paste multiple questions across ${activeSearchSources.length} checked source${activeSearchSources.length > 1 ? "s" : ""}... (Shift+Enter for new line)`
+                  : "Check at least one source in the sidebar..."
+              }
+              className="w-full resize-none rounded-xl border border-zinc-300 dark:border-zinc-800 bg-zinc-50 dark:bg-[#121216] pl-4 pr-12 py-2.5 sm:py-3 text-sm leading-relaxed text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500/30 disabled:opacity-50 transition max-h-45 overflow-y-auto"
+            />
+            <button
+              type="submit"
+              disabled={!canChat || !question.trim() || isLoading}
+              aria-label="Send question"
+              className="absolute right-2 bottom-2 flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-200 dark:disabled:bg-zinc-800 disabled:text-zinc-400 dark:disabled:text-zinc-600 text-white transition cursor-pointer"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+      </main>
+
+      {showPdf && viewerDoc && (
+        <div
+          onMouseDown={() => setIsResizing(true)}
+          onDoubleClick={() => setPdfWidth(46)}
+          title="Drag to resize (double-click to reset)"
+          className={`hidden xl:flex w-1.5 shrink-0 items-center justify-center cursor-col-resize transition-colors group ${
+            isResizing
+              ? "bg-blue-500"
+              : "bg-zinc-200 dark:bg-zinc-800 hover:bg-blue-500/70"
+          }`}
+        >
+          <div className="h-8 w-0.5 rounded-full bg-zinc-400 dark:bg-zinc-600 group-hover:bg-white transition-colors" />
+        </div>
+      )}
+
+      {showPdf && viewerDoc && (
+        <section
+          style={{ "--pdf-w": `${pdfWidth}%` } as React.CSSProperties}
+          className="fixed inset-0 z-40 flex flex-col bg-white dark:bg-[#0d0d10] xl:static xl:z-auto xl:w-(--pdf-w) xl:shrink-0 border-zinc-200 dark:border-zinc-800/80"
+        >
+          <div className="h-14 shrink-0 border-b border-zinc-200 dark:border-zinc-800/80 px-4 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                {viewerDoc.filename}
+              </span>
+              <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:text-zinc-400 shrink-0">
+                Page {pdfPage}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <a
+                href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}`}
+                target="_blank"
+                rel="noreferrer"
+                title="Open preview in new tab"
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Open</span>
+              </a>
+              <button
+                onClick={() => setShowPdf(false)}
+                aria-label="Close document viewer"
+                className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-200 transition cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <iframe
+            key={`${viewerDoc.id}-${pdfPage}-${pdfJumpKey}`}
+            src={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}&view=FitH`}
+            title={viewerDoc.filename}
+            className={`hidden md:block w-full flex-1 h-full min-h-0 border-0 bg-zinc-100 dark:bg-zinc-900 ${
+              isResizing ? "pointer-events-none" : ""
+            }`}
+          />
+
+          <div className="flex md:hidden flex-1 flex-col items-center justify-center p-6 text-center bg-zinc-50 dark:bg-[#0d0d10]">
+            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xs">
+              <FileText className="h-7 w-7 text-blue-600 dark:text-blue-400" />
+            </div>
+            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 break-all max-w-xs">
+              {viewerDoc.filename}
+            </p>
+            <p className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400 max-w-xs">
+              Mobile browsers render documents best in their native viewer. Tap below to jump straight to{" "}
+              <span className="font-medium text-zinc-800 dark:text-zinc-200">Page {pdfPage}</span>.
+            </p>
+            <a
+              href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}`}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 px-5 py-2.5 text-sm font-medium text-white shadow-sm transition"
+            >
+              <ExternalLink className="h-4 w-4" />
+              <span>Open Doc at Page {pdfPage}</span>
+            </a>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
