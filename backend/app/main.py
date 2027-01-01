@@ -33,7 +33,7 @@ from app.db import (
     search_similar_chunks,
     update_chat_session,
 )
-from app.embeddings import embed_texts
+from app.embeddings import QuotaExhaustedError, embed_texts
 from app.parser import (
     SUPPORTED_EXTENSIONS,
     extract_pages_from_file,
@@ -77,6 +77,18 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
+
+
+def _format_api_error(err: Exception) -> tuple[int, str]:
+    if isinstance(err, QuotaExhaustedError):
+        return 429, str(err)
+    msg = str(err)
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return (
+            429,
+            "Gemini API rate limit or quota exceeded. Please wait a minute and try again.",
+        )
+    return 500, msg
 
 
 @app.middleware("http")
@@ -312,7 +324,8 @@ async def api_upload_document(file: UploadFile = File(...)):
         for p in (temp_path, temp_preview_pdf):
             if p.exists():
                 p.unlink()
-        raise HTTPException(status_code=500, detail=str(e))
+        status_code, detail = _format_api_error(e)
+        raise HTTPException(status_code=status_code, detail=detail)
 
 
 @app.get("/documents/{document_id}/file")
@@ -540,6 +553,7 @@ def api_ask_stream(req: AskRequest):
             yield _sse_event("metrics", metrics_payload)
             yield _sse_event("done", {"ok": True})
         except Exception as e:
-            yield _sse_event("error", {"message": str(e)})
+            _, message = _format_api_error(e)
+            yield _sse_event("error", {"message": message})
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
