@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Copy,
+  Download,
   Eraser,
   ExternalLink,
   FileText,
@@ -32,6 +33,7 @@ import {
   ScrollText,
   Send,
   Sparkles,
+  Square,
   Sun,
   Trash2,
   Upload,
@@ -204,6 +206,16 @@ function buildSearchTermFromQuote(text: string): string {
   return words.slice(0, 6).join(" ");
 }
 
+function slugifyFilename(title: string): string {
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || "rag-chat"
+  );
+}
+
 function parseInteractiveQuiz(text: string): QuizQuestion[] | null {
   const keySplit = text.split(/(?:^|\n)(?:#{1,4}\s*|\*\*\s*)Answer Key\b[^\n]*/i);
   if (keySplit.length < 2) return null;
@@ -352,7 +364,7 @@ function InteractiveQuiz({
 
   return (
     <div className="space-y-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-2 pr-14">
         <div className="flex items-center gap-2 text-xs">
           <ListChecks className="h-4 w-4 text-blue-600 dark:text-blue-400" />
           <span className="font-semibold text-zinc-900 dark:text-zinc-100">
@@ -560,7 +572,7 @@ function AssistantMessageContent({
   return (
     <div className="space-y-2">
       {parsedQuiz && showRaw && (
-        <div className="flex justify-end mb-1">
+        <div className="flex justify-end mb-1 pr-14">
           <button
             type="button"
             onClick={() => setShowRaw(false)}
@@ -572,7 +584,7 @@ function AssistantMessageContent({
         </div>
       )}
 
-      <div className="pr-6 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
+      <div className="pr-14 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           components={{
@@ -642,6 +654,7 @@ export default function Home() {
 
   const [question, setQuestion] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -663,6 +676,7 @@ export default function Home() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const messages = activeSessionId ? messagesBySession[activeSessionId] ?? [] : [];
@@ -677,10 +691,14 @@ export default function Home() {
     null;
 
   const canChat = activeSearchSources.length > 0;
+  const isBusy = isLoading || isStreaming;
 
   useEffect(() => {
     setIsDark(document.documentElement.classList.contains("dark"));
     initializeApp();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -775,6 +793,52 @@ export default function Home() {
     } catch {
       // Ignore storage errors
     }
+  }
+
+  function handleStopGenerating() {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsLoading(false);
+    setIsStreaming(false);
+  }
+
+  function handleDownloadMarkdown(msg: ChatMessage, idx: number) {
+    const sessionTitle = activeSession?.title || "RAG Chat";
+    const prevMsg = idx > 0 ? messages[idx - 1] : null;
+
+    const parts: string[] = [`# ${sessionTitle}`, ""];
+    if (prevMsg && prevMsg.role === "user") {
+      parts.push(`## Prompt`, "", formatUserMessage(prevMsg.text), "");
+    }
+    parts.push(`## Response`, "", msg.text.trim(), "");
+
+    if (msg.sources && msg.sources.length > 0) {
+      parts.push("## Sources", "");
+      msg.sources.forEach((src, sIdx) => {
+        const label = src.filename
+          ? `${src.filename}, p. ${src.page_number}`
+          : `Page ${src.page_number}`;
+        const pct = Math.max(0, Math.min(100, Math.round(src.similarity * 100)));
+        const excerpt = src.content.replace(/\s+/g, " ").trim();
+        parts.push(`${sIdx + 1}. **${label}** (${pct}% match)`);
+        parts.push(`   > ${excerpt}`);
+      });
+      parts.push("");
+    }
+
+    const blob = new Blob([parts.join("\n")], {
+      type: "text/markdown;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${slugifyFilename(sessionTitle)}-${idx + 1}.md`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   }
 
   async function createNewChat(
@@ -910,7 +974,7 @@ export default function Home() {
   }
 
   async function toggleDocInActiveChat(docId: number) {
-    let sid = activeSessionId;
+    const sid = activeSessionId;
     if (!sid) {
       const created = await createNewChat([docId], false);
       if (created) setViewerDocId(docId);
@@ -1151,6 +1215,7 @@ export default function Home() {
 
   async function handleClearChat() {
     if (!activeSessionId || messages.length === 0) return;
+    handleStopGenerating();
     setError(null);
 
     try {
@@ -1172,7 +1237,7 @@ export default function Home() {
 
   async function submitQuestion(rawQuestion: string) {
     const trimmed = rawQuestion.trim();
-    if (!trimmed || !canChat || isLoading) return;
+    if (!trimmed || !canChat || isBusy) return;
 
     setError(null);
     setQuestion("");
@@ -1197,7 +1262,10 @@ export default function Home() {
       ],
     }));
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsLoading(true);
+    setIsStreaming(true);
 
     const updateAssistant = (updater: (msg: ChatMessage) => ChatMessage) => {
       setMessagesBySession((prev) => {
@@ -1216,6 +1284,7 @@ export default function Home() {
       const res = await fetch(`${API_BASE}/chat/ask/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           session_id: sessionId,
           document_ids: activeSearchSources.map((d) => d.id),
@@ -1276,6 +1345,10 @@ export default function Home() {
         }
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        // User stopped generation cleanly — keep partial answer intact.
+        return;
+      }
       const errorText =
         err instanceof Error
           ? err.message
@@ -1287,7 +1360,11 @@ export default function Home() {
           : `Error: ${errorText}`,
       }));
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsLoading(false);
+      setIsStreaming(false);
     }
   }
 
@@ -1887,7 +1964,7 @@ export default function Home() {
             )}
 
             {messages.map((msg, idx) => {
-              const isStreamingLast = isLoading && idx === messages.length - 1;
+              const isStreamingLast = isStreaming && idx === messages.length - 1;
               return (
                 <div
                   key={idx}
@@ -1907,17 +1984,30 @@ export default function Home() {
                     </div>
                   ) : (
                     <div className="group relative max-w-[95%] sm:max-w-2xl flex-1 min-w-0 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-3.5 sm:px-4 py-3 sm:py-3.5 text-zinc-800 dark:text-zinc-200 shadow-xs overflow-x-auto">
-                      <button
-                        onClick={() => handleCopy(msg.text, idx)}
-                        title="Copy answer"
-                        className="absolute right-2 top-2 sm:opacity-0 sm:group-hover:opacity-100 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer z-10"
-                      >
-                        {copiedIdx === idx ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                      </button>
+                      <div className="absolute right-2 top-2 flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 transition z-10">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadMarkdown(msg, idx)}
+                          title="Download as Markdown (.md)"
+                          aria-label="Download as Markdown"
+                          className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(msg.text, idx)}
+                          title="Copy answer"
+                          aria-label="Copy answer"
+                          className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer"
+                        >
+                          {copiedIdx === idx ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
 
                       <AssistantMessageContent
                         msg={msg}
@@ -2032,7 +2122,7 @@ export default function Home() {
               {STUDY_MODES.map((mode) => {
                 const Icon = mode.icon;
                 const disabled =
-                  isLoading || activeSearchSources.length < mode.minSources;
+                  isBusy || activeSearchSources.length < mode.minSources;
                 const disabledTitle =
                   activeSearchSources.length < mode.minSources
                     ? `Check at least ${mode.minSources} source${
@@ -2075,7 +2165,7 @@ export default function Home() {
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               onKeyDown={handleKeyDown}
-              disabled={!canChat || isLoading}
+              disabled={!canChat || isBusy}
               placeholder={
                 attachedSources.length === 0
                   ? "Add at least one source to start chatting..."
@@ -2089,14 +2179,26 @@ export default function Home() {
               }
               className="w-full resize-none rounded-xl border border-zinc-300 dark:border-zinc-800 bg-zinc-50 dark:bg-[#121216] pl-4 pr-12 py-2.5 sm:py-3 text-sm leading-relaxed text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500/30 disabled:opacity-50 transition max-h-45 overflow-y-auto"
             />
-            <button
-              type="submit"
-              disabled={!canChat || !question.trim() || isLoading}
-              aria-label="Send question"
-              className="absolute right-2 bottom-2 flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-200 dark:disabled:bg-zinc-800 disabled:text-zinc-400 dark:disabled:text-zinc-600 text-white transition cursor-pointer"
-            >
-              <Send className="h-4 w-4" />
-            </button>
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={handleStopGenerating}
+                title="Stop generating"
+                aria-label="Stop generating"
+                className="absolute right-2 bottom-2 flex h-8 w-8 items-center justify-center rounded-lg bg-red-600 hover:bg-red-500 text-white transition cursor-pointer"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!canChat || !question.trim() || isBusy}
+                aria-label="Send question"
+                className="absolute right-2 bottom-2 flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-200 dark:disabled:bg-zinc-800 disabled:text-zinc-400 dark:disabled:text-zinc-600 text-white transition cursor-pointer"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            )}
           </form>
         </div>
       </main>
