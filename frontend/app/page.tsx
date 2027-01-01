@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertCircle,
+  BookOpenCheck,
   Bot,
   Check,
   ChevronDown,
@@ -13,6 +14,7 @@ import {
   ExternalLink,
   FileText,
   FolderPlus,
+  GitCompareArrows,
   Loader2,
   Menu,
   MessageSquare,
@@ -23,6 +25,7 @@ import {
   PanelRightOpen,
   Pencil,
   Plus,
+  ScrollText,
   Send,
   Sparkles,
   Sun,
@@ -85,6 +88,39 @@ const STARTER_PROMPTS = [
   "List any limitations or future work mentioned",
 ];
 
+const STUDY_MODES = [
+  {
+    id: "summary",
+    label: "Executive Summary",
+    icon: ScrollText,
+    minSources: 1,
+    buildPrompt: (names: string[]) =>
+      `Create a concise Executive Summary across the active source(s) (${names.join(
+        ", "
+      )}). Structure your answer with:\n\n1. **TL;DR** (2-3 sentences)\n2. **Key Takeaways** (5 bullet points)\n3. **Important Terms / Concepts** (brief definitions)\n4. **Open Questions or Limitations**\n\nInclude inline citations for every claim.`,
+  },
+  {
+    id: "quiz",
+    label: "Quiz Generator",
+    icon: BookOpenCheck,
+    minSources: 1,
+    buildPrompt: (names: string[]) =>
+      `Generate a 5-question multiple-choice quiz (options A, B, C, D) grounded strictly in the active source(s) (${names.join(
+        ", "
+      )}). Mix factual recall and conceptual understanding. At the end, include an **Answer Key** with a 1-sentence explanation and inline citation for each correct answer.`,
+  },
+  {
+    id: "compare",
+    label: "Compare Sources",
+    icon: GitCompareArrows,
+    minSources: 2,
+    buildPrompt: (names: string[]) =>
+      `Compare the following checked sources side by side: ${names.join(
+        ", "
+      )}. Present a **Markdown table** with columns for each source comparing:\n- Core Purpose / Scope\n- Key Technologies, Methods, or Concepts\n- Main Findings / Highlights\n- Limitations or Gaps\n\nFollow the table with a short **Synthesis** of where they agree and differ. Include inline citations in every cell.`,
+  },
+] as const;
+
 const SCROLLBAR_CLASS =
   "[&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-800 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-700";
 
@@ -101,6 +137,25 @@ function linkifyCitations(text: string): string {
     const pages = match.match(/\d+/g) ?? [];
     return pages.map((p) => `[p. ${p}](#page-${p})`).join(" ");
   });
+}
+
+function formatUserMessage(text: string): string {
+  const summaryMatch = text.match(
+    /^Create a concise Executive Summary across the active source\(s\) \(([^)]+)\)\./i
+  );
+  if (summaryMatch) return `Executive Summary — ${summaryMatch[1]}`;
+
+  const quizMatch = text.match(
+    /^Generate a 5-question multiple-choice quiz .*? active source\(s\) \(([^)]+)\)\./i
+  );
+  if (quizMatch) return `Quiz Generator — ${quizMatch[1]}`;
+
+  const compareMatch = text.match(
+    /^Compare the following checked sources side by side: ([^\n]+?)\.\s*Present/i
+  );
+  if (compareMatch) return `Compare Sources — ${compareMatch[1]}`;
+
+  return text;
 }
 
 function renderMatchBadge(src: SourceChunk) {
@@ -140,18 +195,30 @@ function renderMetricsBar(metrics?: ChatMetrics) {
   return (
     <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
       <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
-        Retrieval: <span className="font-medium text-zinc-700 dark:text-zinc-300">{metrics.retrieval_ms}ms</span>
+        Retrieval:{" "}
+        <span className="font-medium text-zinc-700 dark:text-zinc-300">
+          {metrics.retrieval_ms}ms
+        </span>
       </span>
       <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
-        Rerank: <span className="font-medium text-zinc-700 dark:text-zinc-300">{metrics.rerank_ms}ms</span>
+        Rerank:{" "}
+        <span className="font-medium text-zinc-700 dark:text-zinc-300">
+          {metrics.rerank_ms}ms
+        </span>
       </span>
       {metrics.ttft_ms !== null && (
         <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
-          TTFT: <span className="font-medium text-zinc-700 dark:text-zinc-300">{metrics.ttft_ms}ms</span>
+          TTFT:{" "}
+          <span className="font-medium text-zinc-700 dark:text-zinc-300">
+            {metrics.ttft_ms}ms
+          </span>
         </span>
       )}
       <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
-        Total: <span className="font-medium text-zinc-700 dark:text-zinc-300">{(metrics.total_ms / 1000).toFixed(2)}s</span>
+        Total:{" "}
+        <span className="font-medium text-zinc-700 dark:text-zinc-300">
+          {(metrics.total_ms / 1000).toFixed(2)}s
+        </span>
       </span>
     </div>
   );
@@ -161,7 +228,9 @@ export default function Home() {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
-  const [messagesBySession, setMessagesBySession] = useState<Record<number, ChatMessage[]>>({});
+  const [messagesBySession, setMessagesBySession] = useState<
+    Record<number, ChatMessage[]>
+  >({});
 
   const [selectedDocIds, setSelectedDocIds] = useState<number[]>([]);
   const [checkedDocIds, setCheckedDocIds] = useState<number[]>([]);
@@ -196,7 +265,9 @@ export default function Home() {
   const messages = activeSessionId ? messagesBySession[activeSessionId] ?? [] : [];
 
   const attachedSources = documents.filter((d) => selectedDocIds.includes(d.id));
-  const activeSearchSources = attachedSources.filter((d) => checkedDocIds.includes(d.id));
+  const activeSearchSources = attachedSources.filter((d) =>
+    checkedDocIds.includes(d.id)
+  );
   const viewerDoc =
     attachedSources.find((d) => d.id === viewerDocId) ??
     attachedSources[0] ??
@@ -253,7 +324,9 @@ export default function Home() {
       const loadedDocs: DocumentItem[] = docsData.documents ?? [];
       setDocuments(loadedDocs);
 
-      const sessionsData = sessionsRes.ok ? await sessionsRes.json() : { sessions: [] };
+      const sessionsData = sessionsRes.ok
+        ? await sessionsRes.json()
+        : { sessions: [] };
       const loadedSessions: ChatSession[] = sessionsData.sessions ?? [];
       setSessions(loadedSessions);
 
@@ -270,7 +343,9 @@ export default function Home() {
         setViewerDocId(null);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not connect to backend.");
+      setError(
+        err instanceof Error ? err.message : "Could not connect to backend."
+      );
     }
   }
 
@@ -299,7 +374,10 @@ export default function Home() {
     }
   }
 
-  async function createNewChat(docIdsOverride?: number[], openSourcePicker = false) {
+  async function createNewChat(
+    docIdsOverride?: number[],
+    openSourcePicker = false
+  ) {
     setError(null);
     const ids = docIdsOverride ?? [];
     try {
@@ -402,7 +480,10 @@ export default function Home() {
     }
   }
 
-  async function persistSelectedDocIds(nextIds: number[], targetSessionId?: number) {
+  async function persistSelectedDocIds(
+    nextIds: number[],
+    targetSessionId?: number
+  ) {
     setSelectedDocIds(nextIds);
     const sid = targetSessionId ?? activeSessionId;
     if (!sid) return;
@@ -436,7 +517,11 @@ export default function Home() {
       : [...selectedDocIds, docId];
 
     setCheckedDocIds((prev) =>
-      exists ? prev.filter((id) => id !== docId) : prev.includes(docId) ? prev : [...prev, docId]
+      exists
+        ? prev.filter((id) => id !== docId)
+        : prev.includes(docId)
+        ? prev
+        : [...prev, docId]
     );
 
     await persistSelectedDocIds(nextIds, sid);
@@ -452,7 +537,9 @@ export default function Home() {
   function toggleSourceChecked(docId: number, e: React.MouseEvent) {
     e.stopPropagation();
     setCheckedDocIds((prev) =>
-      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId]
+      prev.includes(docId)
+        ? prev.filter((id) => id !== docId)
+        : [...prev, docId]
     );
   }
 
@@ -477,7 +564,8 @@ export default function Home() {
 
   function jumpToPage(page: number, docId?: number) {
     if (docId) setViewerDocId(docId);
-    else if (attachedSources.length > 0 && !viewerDocId) setViewerDocId(attachedSources[0].id);
+    else if (attachedSources.length > 0 && !viewerDocId)
+      setViewerDocId(attachedSources[0].id);
     setPdfPage(page);
     setPdfJumpKey((k) => k + 1);
     setShowPdf(true);
@@ -535,7 +623,9 @@ export default function Home() {
       }
       setViewerDocId(newDoc.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error uploading document.");
+      setError(
+        err instanceof Error ? err.message : "Error uploading document."
+      );
     } finally {
       setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -591,7 +681,9 @@ export default function Home() {
         setShowPdf(false);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error deleting document.");
+      setError(
+        err instanceof Error ? err.message : "Error deleting document."
+      );
     }
   }
 
@@ -600,9 +692,12 @@ export default function Home() {
     setError(null);
 
     try {
-      const res = await fetch(`${API_BASE}/sessions/${activeSessionId}/messages`, {
-        method: "DELETE",
-      });
+      const res = await fetch(
+        `${API_BASE}/sessions/${activeSessionId}/messages`,
+        {
+          method: "DELETE",
+        }
+      );
       if (!res.ok) throw new Error("Failed to clear chat history.");
       setMessagesBySession((prev) => ({
         ...prev,
@@ -627,11 +722,17 @@ export default function Home() {
       sessionId = created.id;
     }
 
-    const dynamicTopK = Math.min(10, Math.max(6, activeSearchSources.length * 2));
+    const dynamicTopK = Math.min(
+      10,
+      Math.max(6, activeSearchSources.length * 2)
+    );
 
     setMessagesBySession((prev) => ({
       ...prev,
-      [sessionId!]: [...(prev[sessionId!] ?? []), { role: "user", text: trimmed }],
+      [sessionId!]: [
+        ...(prev[sessionId!] ?? []),
+        { role: "user", text: trimmed },
+      ],
     }));
 
     setIsLoading(true);
@@ -689,12 +790,18 @@ export default function Home() {
 
           if (eventName === "sources") {
             setIsLoading(false);
-            updateAssistant((msg) => ({ ...msg, sources: payload.sources ?? [] }));
+            updateAssistant((msg) => ({
+              ...msg,
+              sources: payload.sources ?? [],
+            }));
           } else if (eventName === "token") {
             setIsLoading(false);
             updateAssistant((msg) => ({ ...msg, text: msg.text + payload.text }));
           } else if (eventName === "metrics") {
-            updateAssistant((msg) => ({ ...msg, metrics: payload as ChatMetrics }));
+            updateAssistant((msg) => ({
+              ...msg,
+              metrics: payload as ChatMetrics,
+            }));
           } else if (eventName === "title") {
             setSessions((prev) =>
               prev.map((s) =>
@@ -708,10 +815,14 @@ export default function Home() {
       }
     } catch (err) {
       const errorText =
-        err instanceof Error ? err.message : "Something went wrong. Please try again.";
+        err instanceof Error
+          ? err.message
+          : "Something went wrong. Please try again.";
       updateAssistant((msg) => ({
         ...msg,
-        text: msg.text ? `${msg.text}\n\nError: ${errorText}` : `Error: ${errorText}`,
+        text: msg.text
+          ? `${msg.text}\n\nError: ${errorText}`
+          : `Error: ${errorText}`,
       }));
     } finally {
       setIsLoading(false);
@@ -824,7 +935,9 @@ export default function Home() {
               </span>
             </div>
 
-            <div className={`flex-1 overflow-y-auto px-4 pb-4 space-y-1.5 ${SCROLLBAR_CLASS}`}>
+            <div
+              className={`flex-1 overflow-y-auto px-4 pb-4 space-y-1.5 ${SCROLLBAR_CLASS}`}
+            >
               {documents.length === 0 ? (
                 <p className="py-8 text-center text-xs text-zinc-500">
                   No documents uploaded yet. Upload one above to get started.
@@ -856,7 +969,9 @@ export default function Home() {
                         <p className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
                           {doc.filename}
                         </p>
-                        <p className="text-[10px] text-zinc-500">{doc.total_pages} pages</p>
+                        <p className="text-[10px] text-zinc-500">
+                          {doc.total_pages} pages
+                        </p>
                       </div>
 
                       <span
@@ -948,7 +1063,9 @@ export default function Home() {
             </span>
           </div>
 
-          <div className={`flex-1 overflow-y-auto px-3 pb-2 space-y-1 ${SCROLLBAR_CLASS}`}>
+          <div
+            className={`flex-1 overflow-y-auto px-3 pb-2 space-y-1 ${SCROLLBAR_CLASS}`}
+          >
             {sessions.length === 0 ? (
               <p className="px-2 py-3 text-center text-[11px] text-zinc-500">
                 Click <strong>+ New Chat</strong> to start an isolated notebook.
@@ -969,7 +1086,9 @@ export default function Home() {
                   >
                     <MessageSquare
                       className={`h-3.5 w-3.5 shrink-0 ${
-                        isActive ? "text-blue-600 dark:text-blue-400" : "text-zinc-400"
+                        isActive
+                          ? "text-blue-600 dark:text-blue-400"
+                          : "text-zinc-400"
                       }`}
                     />
                     <div className="min-w-0 flex-1">
@@ -989,7 +1108,9 @@ export default function Home() {
                         />
                       ) : (
                         <>
-                          <p className="truncate text-xs font-medium">{session.title}</p>
+                          <p className="truncate text-xs font-medium">
+                            {session.title}
+                          </p>
                           <p className="text-[10px] text-zinc-500">
                             {session.document_ids.length} source
                             {session.document_ids.length === 1 ? "" : "s"}
@@ -1058,7 +1179,9 @@ export default function Home() {
             </div>
           </div>
 
-          <div className={`overflow-y-auto px-3 pb-3 space-y-1 ${SCROLLBAR_CLASS}`}>
+          <div
+            className={`overflow-y-auto px-3 pb-3 space-y-1 ${SCROLLBAR_CLASS}`}
+          >
             {attachedSources.length === 0 ? (
               <button
                 type="button"
@@ -1098,10 +1221,16 @@ export default function Home() {
                       className="h-3.5 w-3.5 shrink-0 rounded accent-blue-600 cursor-pointer"
                     />
                     <div className="min-w-0 flex-1">
-                      <p className={`truncate text-xs font-medium ${!isChecked ? "line-through opacity-70" : ""}`}>
+                      <p
+                        className={`truncate text-xs font-medium ${
+                          !isChecked ? "line-through opacity-70" : ""
+                        }`}
+                      >
                         {doc.filename}
                       </p>
-                      <p className="text-[10px] text-zinc-500">{doc.total_pages} pages</p>
+                      <p className="text-[10px] text-zinc-500">
+                        {doc.total_pages} pages
+                      </p>
                     </div>
                     <button
                       onClick={(e) => removeSourceFromChat(doc.id, e)}
@@ -1131,7 +1260,9 @@ export default function Home() {
 
             <button
               onClick={() => setSidebarCollapsed((c) => !c)}
-              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={
+                sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"
+              }
               title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
               className="hidden lg:flex shrink-0 rounded-md p-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
             >
@@ -1159,11 +1290,17 @@ export default function Home() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               onClick={toggleTheme}
-              aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
+              aria-label={
+                isDark ? "Switch to light theme" : "Switch to dark theme"
+              }
               title={isDark ? "Switch to light theme" : "Switch to dark theme"}
               className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition cursor-pointer"
             >
-              {isDark ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
+              {isDark ? (
+                <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4" />
+              )}
             </button>
 
             {viewerDoc && (
@@ -1213,7 +1350,9 @@ export default function Home() {
           </div>
         )}
 
-        <div className={`flex-1 overflow-y-auto px-3 sm:px-6 py-4 sm:py-6 ${SCROLLBAR_CLASS}`}>
+        <div
+          className={`flex-1 overflow-y-auto px-3 sm:px-6 py-4 sm:py-6 ${SCROLLBAR_CLASS}`}
+        >
           <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6">
             {messages.length === 0 && !isLoading && (
               <div className="flex flex-col items-center justify-center py-10 sm:py-16 text-center px-2">
@@ -1231,7 +1370,8 @@ export default function Home() {
                       Add sources to this chat
                     </h2>
                     <p className="mt-1.5 max-w-sm text-xs text-zinc-500 dark:text-zinc-400">
-                      Each chat is isolated to its own documents. Upload a PDF, DOCX, or PPTX, or pick from your library.
+                      Each chat is isolated to its own documents. Upload a PDF,
+                      DOCX, or PPTX, or pick from your library.
                     </p>
                     <button
                       onClick={() => setShowAddSourceModal(true)}
@@ -1247,17 +1387,19 @@ export default function Home() {
                       Check at least one source
                     </h2>
                     <p className="mt-1.5 max-w-sm text-xs text-zinc-500 dark:text-zinc-400">
-                      Use the checkboxes under Sources in the sidebar to choose which documents to search.
+                      Use the checkboxes under Sources in the sidebar to choose
+                      which documents to search.
                     </p>
                   </>
                 ) : (
                   <>
                     <h2 className="text-base sm:text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                      Ask anything across {activeSearchSources.length} checked source
-                      {activeSearchSources.length === 1 ? "" : "s"}
+                      Ask anything across {activeSearchSources.length} checked
+                      source{activeSearchSources.length === 1 ? "" : "s"}
                     </h2>
                     <p className="mt-1.5 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
-                      Ask single questions or paste an entire quiz—each question is retrieved and answered individually.
+                      Ask single questions, paste an entire quiz, or use the
+                      one-click Study &amp; Research mode chips below.
                     </p>
 
                     <div className="mt-6 grid w-full max-w-xl grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1291,7 +1433,7 @@ export default function Home() {
 
                 {msg.role === "user" ? (
                   <div className="max-w-[85%] sm:max-w-xl rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed text-white shadow-sm whitespace-pre-wrap wrap-break-word">
-                    {msg.text}
+                    {formatUserMessage(msg.text)}
                   </div>
                 ) : (
                   <div className="group relative max-w-[95%] sm:max-w-2xl flex-1 min-w-0 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-3.5 sm:px-4 py-3 sm:py-3.5 text-zinc-800 dark:text-zinc-200 shadow-xs overflow-x-auto">
@@ -1320,7 +1462,9 @@ export default function Home() {
                               return (
                                 <button
                                   type="button"
-                                  onClick={() => jumpToDocByName(docName, pageNum)}
+                                  onClick={() =>
+                                    jumpToDocByName(docName, pageNum)
+                                  }
                                   className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
                                 >
                                   {children}
@@ -1328,7 +1472,10 @@ export default function Home() {
                               );
                             }
                             if (href && href.startsWith("#page-")) {
-                              const pageNum = parseInt(href.replace("#page-", ""), 10);
+                              const pageNum = parseInt(
+                                href.replace("#page-", ""),
+                                10
+                              );
                               return (
                                 <button
                                   type="button"
@@ -1364,7 +1511,10 @@ export default function Home() {
                         </summary>
                         <div className="mt-2.5 space-y-2">
                           {msg.sources.map((src, sIdx) => {
-                            const pct = Math.max(0, Math.min(100, Math.round(src.similarity * 100)));
+                            const pct = Math.max(
+                              0,
+                              Math.min(100, Math.round(src.similarity * 100))
+                            );
                             return (
                               <div
                                 key={sIdx}
@@ -1374,10 +1524,16 @@ export default function Home() {
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() => jumpToPage(src.page_number, src.document_id)}
+                                      onClick={() =>
+                                        jumpToPage(
+                                          src.page_number,
+                                          src.document_id
+                                        )
+                                      }
                                       className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
                                     >
-                                      {src.filename ? `${src.filename} · ` : ""}Page {src.page_number}
+                                      {src.filename ? `${src.filename} · ` : ""}
+                                      Page {src.page_number}
                                     </button>
                                     {renderMatchBadge(src)}
                                   </div>
@@ -1432,7 +1588,51 @@ export default function Home() {
         </div>
 
         <div className="shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#09090b] px-3 sm:px-6 py-3 sm:py-4">
-          <form onSubmit={handleAsk} className="mx-auto max-w-3xl relative flex items-end">
+          {attachedSources.length > 0 && (
+            <div className="mx-auto max-w-3xl mb-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 mr-1">
+                Modes:
+              </span>
+              {STUDY_MODES.map((mode) => {
+                const Icon = mode.icon;
+                const disabled =
+                  isLoading || activeSearchSources.length < mode.minSources;
+                const disabledTitle =
+                  activeSearchSources.length < mode.minSources
+                    ? `Check at least ${mode.minSources} source${
+                        mode.minSources > 1 ? "s" : ""
+                      } to use ${mode.label}`
+                    : `Run ${mode.label} on ${activeSearchSources.length} checked source${
+                        activeSearchSources.length > 1 ? "s" : ""
+                      }`;
+
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    disabled={disabled}
+                    title={disabledTitle}
+                    onClick={() =>
+                      submitQuestion(
+                        mode.buildPrompt(
+                          activeSearchSources.map((d) => d.filename)
+                        )
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 hover:border-blue-300 dark:hover:border-blue-500/40 hover:bg-blue-50/60 dark:hover:bg-blue-500/10 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-40 disabled:cursor-not-allowed px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 transition cursor-pointer"
+                  >
+                    <Icon className="h-3 w-3" />
+                    <span>{mode.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleAsk}
+            className="mx-auto max-w-3xl relative flex items-end"
+          >
             <textarea
               ref={textareaRef}
               rows={1}
@@ -1444,7 +1644,11 @@ export default function Home() {
                 attachedSources.length === 0
                   ? "Add at least one source to start chatting..."
                   : activeSearchSources.length > 0
-                  ? `Ask or paste multiple questions across ${activeSearchSources.length} checked source${activeSearchSources.length > 1 ? "s" : ""}... (Shift+Enter for new line)`
+                  ? `Ask or paste multiple questions across ${
+                      activeSearchSources.length
+                    } checked source${
+                      activeSearchSources.length > 1 ? "s" : ""
+                    }... (Shift+Enter for new line)`
                   : "Check at least one source in the sidebar..."
               }
               className="w-full resize-none rounded-xl border border-zinc-300 dark:border-zinc-800 bg-zinc-50 dark:bg-[#121216] pl-4 pr-12 py-2.5 sm:py-3 text-sm leading-relaxed text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500/30 disabled:opacity-50 transition max-h-45 overflow-y-auto"
@@ -1530,8 +1734,12 @@ export default function Home() {
               {viewerDoc.filename}
             </p>
             <p className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400 max-w-xs">
-              Mobile browsers render documents best in their native viewer. Tap below to jump straight to{" "}
-              <span className="font-medium text-zinc-800 dark:text-zinc-200">Page {pdfPage}</span>.
+              Mobile browsers render documents best in their native viewer. Tap
+              below to jump straight to{" "}
+              <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                Page {pdfPage}
+              </span>
+              .
             </p>
             <a
               href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}`}
