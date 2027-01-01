@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -8,6 +8,7 @@ import {
   BookOpenCheck,
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
   Copy,
   Eraser,
@@ -15,6 +16,8 @@ import {
   FileText,
   FolderPlus,
   GitCompareArrows,
+  Highlighter,
+  ListChecks,
   Loader2,
   Menu,
   MessageSquare,
@@ -25,6 +28,7 @@ import {
   PanelRightOpen,
   Pencil,
   Plus,
+  RotateCcw,
   ScrollText,
   Send,
   Sparkles,
@@ -33,6 +37,7 @@ import {
   Upload,
   User,
   X,
+  XCircle,
 } from "lucide-react";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
@@ -81,6 +86,22 @@ interface ChatMessage {
   metrics?: ChatMetrics;
 }
 
+interface HighlightedQuote {
+  text: string;
+  page_number: number;
+  filename?: string;
+  document_id?: number;
+  match_type?: MatchType;
+}
+
+interface QuizQuestion {
+  number: number;
+  question: string;
+  options: { label: string; text: string }[];
+  correctAnswer?: string;
+  explanation?: string;
+}
+
 const STARTER_PROMPTS = [
   "Summarize the main purpose of these sources",
   "What technologies or methods are used?",
@@ -107,7 +128,7 @@ const STUDY_MODES = [
     buildPrompt: (names: string[]) =>
       `Generate a 5-question multiple-choice quiz (options A, B, C, D) grounded strictly in the active source(s) (${names.join(
         ", "
-      )}). Mix factual recall and conceptual understanding. At the end, include an **Answer Key** with a 1-sentence explanation and inline citation for each correct answer.`,
+      )}). Mix factual recall and conceptual understanding.\n\nUse this exact formatting:\n1. Question text\n- A. Option text\n- B. Option text\n- C. Option text\n- D. Option text\n\nAt the end, include an **Answer Key** section formatted as:\n1. **A** — 1-sentence explanation with inline citation.`,
   },
   {
     id: "compare",
@@ -125,8 +146,6 @@ const SCROLLBAR_CLASS =
   "[&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-800 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-700";
 
 function linkifyCitations(text: string): string {
-  // Handle single-doc (1+ pages) and multi-doc (semicolon-separated) citations
-  // e.g. [Week-2.pdf, p. 14, 47, 77] or [Week-1_B (1).pdf, p. 2; Week-2.pdf, p. 14, 44]
   const withDocCitations = text.replace(
     /\[([^\[\]]*?\.(?:pdf|docx|pptx)[^\[\]]*)\]/gi,
     (fullMatch, inner: string) => {
@@ -154,7 +173,6 @@ function linkifyCitations(text: string): string {
     }
   );
 
-  // Fallback for single-doc [p. 12] / [p. 12, 14] citations
   return withDocCitations.replace(/\[p\.\s*[\d,\s\.p]+\]/gi, (match) => {
     const pages = match.match(/\d+/g) ?? [];
     return pages.map((p) => `[p. ${p}](#page-${p})`).join(" ");
@@ -180,7 +198,76 @@ function formatUserMessage(text: string): string {
   return text;
 }
 
-function renderMatchBadge(src: SourceChunk) {
+function buildSearchTermFromQuote(text: string): string {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  const words = cleaned.split(" ").filter((w) => w.length > 2);
+  return words.slice(0, 6).join(" ");
+}
+
+function parseInteractiveQuiz(text: string): QuizQuestion[] | null {
+  const keySplit = text.split(/(?:^|\n)(?:#{1,4}\s*|\*\*\s*)Answer Key\b[^\n]*/i);
+  if (keySplit.length < 2) return null;
+
+  const questionsPart = keySplit[0];
+  const answerKeyPart = keySplit.slice(1).join("\n");
+
+  const questionRegex =
+    /(?:^|\n)\s*(\d+)\.\s*(?:\*\*)?(.+?)(?:\*\*)?\s*\n((?:\s*(?:[-*]\s*)?[A-D][\.\)]\s*.+(?:\n|$))+)/g;
+
+  const questions: QuizQuestion[] = [];
+  let qMatch: RegExpExecArray | null;
+
+  while ((qMatch = questionRegex.exec(questionsPart)) !== null) {
+    const number = parseInt(qMatch[1], 10);
+    const questionText = qMatch[2].replace(/\*\*/g, "").trim();
+    const optionsBlock = qMatch[3];
+    const options: { label: string; text: string }[] = [];
+
+    const optRegex = /(?:^|\n)\s*(?:[-*]\s*)?([A-D])[\.\)]\s*(.+)/g;
+    let oMatch: RegExpExecArray | null;
+    while ((oMatch = optRegex.exec(optionsBlock)) !== null) {
+      options.push({
+        label: oMatch[1].toUpperCase(),
+        text: oMatch[2].trim(),
+      });
+    }
+
+    if (options.length >= 2) {
+      questions.push({ number, question: questionText, options });
+    }
+  }
+
+  if (questions.length < 2) return null;
+
+  const ansMap = new Map<number, { answer: string; explanation: string }>();
+  const ansRegex =
+    /(?:^|\n)\s*(?:[-*]\s*)?(\d+)\.\s*(?:\*\*)?([A-D])(?:[\.\):]|\*\*)?\s*(?:[—–\-:]\s*)?(.*)/g;
+  let aMatch: RegExpExecArray | null;
+  while ((aMatch = ansRegex.exec(answerKeyPart)) !== null) {
+    const num = parseInt(aMatch[1], 10);
+    const letter = aMatch[2].toUpperCase();
+    const expl = (aMatch[3] || "").replace(/^\*\*\s*/, "").trim();
+    ansMap.set(num, { answer: letter, explanation: expl });
+  }
+
+  if (ansMap.size === 0) return null;
+
+  return questions.map((q) => {
+    const ans = ansMap.get(q.number);
+    return {
+      ...q,
+      correctAnswer: ans?.answer,
+      explanation: ans?.explanation,
+    };
+  });
+}
+
+function renderMatchBadge(src: {
+  match_type?: MatchType;
+  vector_rank?: number | null;
+  fts_rank?: number | null;
+  rrf_score?: number;
+}) {
   const matchType = src.match_type;
   if (!matchType) return null;
 
@@ -246,6 +333,297 @@ function renderMetricsBar(metrics?: ChatMetrics) {
   );
 }
 
+function InteractiveQuiz({
+  questions,
+  onJumpPage,
+  onJumpDoc,
+}: {
+  questions: QuizQuestion[];
+  onJumpPage: (page: number) => void;
+  onJumpDoc: (filename: string, page: number) => void;
+}) {
+  const [selected, setSelected] = useState<Record<number, string>>({});
+
+  const answeredCount = Object.keys(selected).length;
+  const correctCount = questions.reduce(
+    (acc, q) => (selected[q.number] === q.correctAnswer ? acc + 1 : acc),
+    0
+  );
+
+  return (
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-2">
+        <div className="flex items-center gap-2 text-xs">
+          <ListChecks className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+            Interactive Quiz
+          </span>
+          <span className="rounded-full bg-blue-100 dark:bg-blue-500/20 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+            {answeredCount}/{questions.length} answered
+          </span>
+          {answeredCount > 0 && (
+            <span className="rounded-full bg-emerald-100 dark:bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+              Score: {correctCount}/{answeredCount}
+            </span>
+          )}
+        </div>
+        {answeredCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setSelected({})}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Reset</span>
+          </button>
+        )}
+      </div>
+
+      {questions.map((q) => {
+        const picked = selected[q.number];
+        const isAnswered = Boolean(picked);
+        const isCorrect = picked === q.correctAnswer;
+
+        return (
+          <div
+            key={q.number}
+            className="rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-950/40 p-3.5 space-y-2.5"
+          >
+            <p className="text-xs sm:text-sm font-semibold text-zinc-900 dark:text-zinc-100 leading-snug">
+              {q.number}. {q.question}
+            </p>
+
+            <div className="space-y-1.5">
+              {q.options.map((opt) => {
+                const isPicked = picked === opt.label;
+                const isRightOption = q.correctAnswer === opt.label;
+
+                let btnStyle =
+                  "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/80 hover:border-blue-300 dark:hover:border-blue-500/40 hover:bg-blue-50/40 dark:hover:bg-blue-500/10 text-zinc-800 dark:text-zinc-200";
+                if (isAnswered) {
+                  if (isRightOption) {
+                    btnStyle =
+                      "border-emerald-400 dark:border-emerald-500/60 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-200";
+                  } else if (isPicked) {
+                    btnStyle =
+                      "border-red-400 dark:border-red-500/60 bg-red-50 dark:bg-red-500/15 text-red-900 dark:text-red-200";
+                  } else {
+                    btnStyle =
+                      "border-zinc-200/70 dark:border-zinc-800/60 bg-white/60 dark:bg-zinc-900/40 text-zinc-400 dark:text-zinc-500";
+                  }
+                }
+
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    disabled={isAnswered}
+                    onClick={() =>
+                      setSelected((prev) => ({
+                        ...prev,
+                        [q.number]: opt.label,
+                      }))
+                    }
+                    className={`flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                      isAnswered ? "cursor-default" : "cursor-pointer"
+                    } ${btnStyle}`}
+                  >
+                    <span className="mt-0.5 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full border border-current/25 text-[10px] font-bold">
+                      {opt.label}
+                    </span>
+                    <span className="flex-1 leading-relaxed">{opt.text}</span>
+                    {isAnswered && isRightOption && (
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
+                    )}
+                    {isAnswered && isPicked && !isRightOption && (
+                      <XCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400 mt-0.5" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {isAnswered && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs leading-relaxed ${
+                  isCorrect
+                    ? "border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-900 dark:text-emerald-200"
+                    : "border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                }`}
+              >
+                <span className="font-semibold mr-1.5">
+                  {isCorrect
+                    ? "Correct!"
+                    : `Incorrect — Answer is ${q.correctAnswer}.`}
+                </span>
+                {q.explanation && (
+                  <span className="[&_p]:inline">
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        a: ({ href, children }) => {
+                          if (href && href.startsWith("#doc-")) {
+                            const raw = href.replace("#doc-", "");
+                            const [encodedName, pageStr] = raw.split("::");
+                            const docName = decodeURIComponent(encodedName);
+                            const pageNum = parseInt(pageStr, 10);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onJumpDoc(docName, pageNum)}
+                                className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                              >
+                                {children}
+                              </button>
+                            );
+                          }
+                          if (href && href.startsWith("#page-")) {
+                            const pageNum = parseInt(
+                              href.replace("#page-", ""),
+                              10
+                            );
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onJumpPage(pageNum)}
+                                className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                              >
+                                {children}
+                              </button>
+                            );
+                          }
+                          return (
+                            <a
+                              href={href}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline"
+                            >
+                              {children}
+                            </a>
+                          );
+                        },
+                      }}
+                    >
+                      {linkifyCitations(q.explanation)}
+                    </ReactMarkdown>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function AssistantMessageContent({
+  msg,
+  isStreamingLast,
+  onJumpPage,
+  onJumpDoc,
+}: {
+  msg: ChatMessage;
+  isStreamingLast: boolean;
+  onJumpPage: (page: number, sources?: SourceChunk[]) => void;
+  onJumpDoc: (filename: string, page: number, sources?: SourceChunk[]) => void;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+
+  const parsedQuiz = useMemo(() => {
+    if (isStreamingLast) return null;
+    return parseInteractiveQuiz(msg.text);
+  }, [msg.text, isStreamingLast]);
+
+  if (parsedQuiz && !showRaw) {
+    return (
+      <div className="space-y-2">
+        <InteractiveQuiz
+          questions={parsedQuiz}
+          onJumpPage={(p) => onJumpPage(p, msg.sources)}
+          onJumpDoc={(f, p) => onJumpDoc(f, p, msg.sources)}
+        />
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={() => setShowRaw(true)}
+            className="text-[11px] font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline cursor-pointer"
+          >
+            View raw text
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2">
+      {parsedQuiz && showRaw && (
+        <div className="flex justify-end mb-1">
+          <button
+            type="button"
+            onClick={() => setShowRaw(false)}
+            className="inline-flex items-center gap-1 rounded-md border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/15 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 cursor-pointer"
+          >
+            <ListChecks className="h-3 w-3" />
+            <span>Switch to Interactive Quiz</span>
+          </button>
+        </div>
+      )}
+
+      <div className="pr-6 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            a: ({ href, children }) => {
+              if (href && href.startsWith("#doc-")) {
+                const raw = href.replace("#doc-", "");
+                const [encodedName, pageStr] = raw.split("::");
+                const docName = decodeURIComponent(encodedName);
+                const pageNum = parseInt(pageStr, 10);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onJumpDoc(docName, pageNum, msg.sources)}
+                    className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                  >
+                    {children}
+                  </button>
+                );
+              }
+              if (href && href.startsWith("#page-")) {
+                const pageNum = parseInt(href.replace("#page-", ""), 10);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onJumpPage(pageNum, msg.sources)}
+                    className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                  >
+                    {children}
+                  </button>
+                );
+              }
+              return (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-blue-600 dark:text-blue-400 underline hover:text-blue-500 dark:hover:text-blue-300"
+                >
+                  {children}
+                </a>
+              );
+            },
+          }}
+        >
+          {linkifyCitations(msg.text)}
+        </ReactMarkdown>
+      </div>
+    </div>
+  );
+}
+
 export default function Home() {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -267,6 +645,7 @@ export default function Home() {
   const [isUploading, setIsUploading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copiedQuote, setCopiedQuote] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [isDark, setIsDark] = useState(true);
@@ -275,6 +654,8 @@ export default function Home() {
   const [showPdf, setShowPdf] = useState(false);
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfJumpKey, setPdfJumpKey] = useState(0);
+  const [highlightedQuote, setHighlightedQuote] =
+    useState<HighlightedQuote | null>(null);
 
   const [pdfWidth, setPdfWidth] = useState(46);
   const [isResizing, setIsResizing] = useState(false);
@@ -417,6 +798,7 @@ export default function Home() {
       setCheckedDocIds(created.document_ids);
       setViewerDocId(created.document_ids[0] ?? null);
       setShowPdf(false);
+      setHighlightedQuote(null);
       setMessagesBySession((prev) => ({ ...prev, [created.id]: [] }));
       setSidebarOpen(false);
       if (openSourcePicker) setShowAddSourceModal(true);
@@ -432,6 +814,7 @@ export default function Home() {
     setSelectedDocIds(session.document_ids);
     setCheckedDocIds(session.document_ids);
     setViewerDocId(session.document_ids[0] ?? null);
+    setHighlightedQuote(null);
     if (session.document_ids.length === 0) setShowPdf(false);
     loadSessionMessages(session.id);
     setSidebarOpen(false);
@@ -478,6 +861,7 @@ export default function Home() {
         if (activeSessionId === sessionId) {
           const next = remaining[0] ?? null;
           setActiveSessionId(next?.id ?? null);
+          setHighlightedQuote(null);
           if (next) {
             setSelectedDocIds(next.document_ids);
             setCheckedDocIds(next.document_ids);
@@ -584,23 +968,78 @@ export default function Home() {
     }
   }
 
-  function jumpToPage(page: number, docId?: number) {
+  function jumpToPage(
+    page: number,
+    docId?: number,
+    quote?: HighlightedQuote | null
+  ) {
     if (docId) setViewerDocId(docId);
     else if (attachedSources.length > 0 && !viewerDocId)
       setViewerDocId(attachedSources[0].id);
     setPdfPage(page);
+    setHighlightedQuote(quote ?? null);
     setPdfJumpKey((k) => k + 1);
     setShowPdf(true);
   }
 
-  function jumpToDocByName(filename: string, page: number) {
+  function jumpToPageWithSources(page: number, sources?: SourceChunk[]) {
+    const matching = sources?.find((s) => s.page_number === page);
+    jumpToPage(
+      page,
+      matching?.document_id,
+      matching
+        ? {
+            text: matching.content,
+            page_number: matching.page_number,
+            filename: matching.filename,
+            document_id: matching.document_id,
+            match_type: matching.match_type,
+          }
+        : null
+    );
+  }
+
+  function jumpToDocByName(
+    filename: string,
+    page: number,
+    sources?: SourceChunk[]
+  ) {
     const match = attachedSources.find(
       (d) => d.filename.toLowerCase() === filename.toLowerCase()
     );
     const fallback = documents.find(
       (d) => d.filename.toLowerCase() === filename.toLowerCase()
     );
-    jumpToPage(page, match?.id ?? fallback?.id);
+    const targetDocId = match?.id ?? fallback?.id;
+    const matchingSource = sources?.find(
+      (s) =>
+        s.page_number === page &&
+        (s.document_id === targetDocId ||
+          s.filename?.toLowerCase() === filename.toLowerCase())
+    );
+    jumpToPage(
+      page,
+      targetDocId,
+      matchingSource
+        ? {
+            text: matchingSource.content,
+            page_number: matchingSource.page_number,
+            filename: matchingSource.filename ?? filename,
+            document_id: matchingSource.document_id ?? targetDocId,
+            match_type: matchingSource.match_type,
+          }
+        : null
+    );
+  }
+
+  async function handleCopyQuote(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedQuote(true);
+      setTimeout(() => setCopiedQuote(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
   }
 
   async function uploadFile(file: File) {
@@ -701,6 +1140,7 @@ export default function Home() {
       if (viewerDocId === docId) {
         setViewerDocId(null);
         setShowPdf(false);
+        setHighlightedQuote(null);
       }
     } catch (err) {
       setError(
@@ -872,6 +1312,12 @@ export default function Home() {
       // Clipboard API unavailable
     }
   }
+
+  const pdfSearchHash = highlightedQuote
+    ? `&search=${encodeURIComponent(
+        buildSearchTermFromQuote(highlightedQuote.text)
+      )}`
+    : "";
 
   return (
     <div
@@ -1225,7 +1671,7 @@ export default function Home() {
                 return (
                   <div
                     key={doc.id}
-                    onClick={() => jumpToPage(1, doc.id)}
+                    onClick={() => jumpToPage(1, doc.id, null)}
                     className={`group flex items-center gap-2 rounded-lg px-2.5 py-2 cursor-pointer transition border ${
                       isViewing
                         ? "bg-blue-50 border-blue-200 text-blue-900 dark:bg-zinc-800/70 dark:border-zinc-700 dark:text-zinc-100"
@@ -1440,158 +1886,126 @@ export default function Home() {
               </div>
             )}
 
-            {messages.map((msg, idx) => (
-              <div
-                key={idx}
-                className={`flex gap-2.5 sm:gap-3 ${
-                  msg.role === "user" ? "justify-end" : "justify-start"
-                }`}
-              >
-                {msg.role === "assistant" && (
-                  <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-                    <Bot className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                  </div>
-                )}
-
-                {msg.role === "user" ? (
-                  <div className="max-w-[85%] sm:max-w-xl rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed text-white shadow-sm whitespace-pre-wrap wrap-break-word">
-                    {formatUserMessage(msg.text)}
-                  </div>
-                ) : (
-                  <div className="group relative max-w-[95%] sm:max-w-2xl flex-1 min-w-0 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-3.5 sm:px-4 py-3 sm:py-3.5 text-zinc-800 dark:text-zinc-200 shadow-xs overflow-x-auto">
-                    <button
-                      onClick={() => handleCopy(msg.text, idx)}
-                      title="Copy answer"
-                      className="absolute right-2 top-2 sm:opacity-0 sm:group-hover:opacity-100 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer"
-                    >
-                      {copiedIdx === idx ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-
-                    <div className="pr-6 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          a: ({ href, children }) => {
-                            if (href && href.startsWith("#doc-")) {
-                              const raw = href.replace("#doc-", "");
-                              const [encodedName, pageStr] = raw.split("::");
-                              const docName = decodeURIComponent(encodedName);
-                              const pageNum = parseInt(pageStr, 10);
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    jumpToDocByName(docName, pageNum)
-                                  }
-                                  className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
-                                >
-                                  {children}
-                                </button>
-                              );
-                            }
-                            if (href && href.startsWith("#page-")) {
-                              const pageNum = parseInt(
-                                href.replace("#page-", ""),
-                                10
-                              );
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() => jumpToPage(pageNum)}
-                                  className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
-                                >
-                                  {children}
-                                </button>
-                              );
-                            }
-                            return (
-                              <a
-                                href={href}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-blue-600 dark:text-blue-400 underline hover:text-blue-500 dark:hover:text-blue-300"
-                              >
-                                {children}
-                              </a>
-                            );
-                          },
-                        }}
-                      >
-                        {linkifyCitations(msg.text)}
-                      </ReactMarkdown>
+            {messages.map((msg, idx) => {
+              const isStreamingLast = isLoading && idx === messages.length - 1;
+              return (
+                <div
+                  key={idx}
+                  className={`flex gap-2.5 sm:gap-3 ${
+                    msg.role === "user" ? "justify-end" : "justify-start"
+                  }`}
+                >
+                  {msg.role === "assistant" && (
+                    <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                      <Bot className="h-4 w-4 text-blue-600 dark:text-blue-400" />
                     </div>
+                  )}
 
-                    {msg.sources && msg.sources.length > 0 && (
-                      <details className="mt-3.5 pt-2.5 border-t border-zinc-200 dark:border-zinc-800/80 group/sources">
-                        <summary className="flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer select-none list-none">
-                          <ChevronDown className="h-3.5 w-3.5 transition-transform group-open/sources:rotate-180" />
-                          <span>Sources ({msg.sources.length} excerpts)</span>
-                        </summary>
-                        <div className="mt-2.5 space-y-2">
-                          {msg.sources.map((src, sIdx) => {
-                            const pct = Math.max(
-                              0,
-                              Math.min(100, Math.round(src.similarity * 100))
-                            );
-                            return (
-                              <div
-                                key={sIdx}
-                                className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/70 p-3 text-xs"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        jumpToPage(
-                                          src.page_number,
-                                          src.document_id
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
-                                    >
-                                      {src.filename ? `${src.filename} · ` : ""}
-                                      Page {src.page_number}
-                                    </button>
-                                    {renderMatchBadge(src)}
-                                  </div>
-                                  <div className="flex items-center gap-2">
-                                    <div className="h-1.5 w-14 sm:w-16 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                                      <div
-                                        className="h-full rounded-full bg-emerald-500"
-                                        style={{ width: `${pct}%` }}
-                                      />
+                  {msg.role === "user" ? (
+                    <div className="max-w-[85%] sm:max-w-xl rounded-2xl rounded-tr-sm bg-blue-600 px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed text-white shadow-sm whitespace-pre-wrap wrap-break-word">
+                      {formatUserMessage(msg.text)}
+                    </div>
+                  ) : (
+                    <div className="group relative max-w-[95%] sm:max-w-2xl flex-1 min-w-0 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-3.5 sm:px-4 py-3 sm:py-3.5 text-zinc-800 dark:text-zinc-200 shadow-xs overflow-x-auto">
+                      <button
+                        onClick={() => handleCopy(msg.text, idx)}
+                        title="Copy answer"
+                        className="absolute right-2 top-2 sm:opacity-0 sm:group-hover:opacity-100 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer z-10"
+                      >
+                        {copiedIdx === idx ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+
+                      <AssistantMessageContent
+                        msg={msg}
+                        isStreamingLast={isStreamingLast}
+                        onJumpPage={jumpToPageWithSources}
+                        onJumpDoc={jumpToDocByName}
+                      />
+
+                      {msg.sources && msg.sources.length > 0 && (
+                        <details className="mt-3.5 pt-2.5 border-t border-zinc-200 dark:border-zinc-800/80 group/sources">
+                          <summary className="flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer select-none list-none">
+                            <ChevronDown className="h-3.5 w-3.5 transition-transform group-open/sources:rotate-180" />
+                            <span>Sources ({msg.sources.length} excerpts)</span>
+                          </summary>
+                          <div className="mt-2.5 space-y-2">
+                            {msg.sources.map((src, sIdx) => {
+                              const pct = Math.max(
+                                0,
+                                Math.min(100, Math.round(src.similarity * 100))
+                              );
+                              return (
+                                <div
+                                  key={sIdx}
+                                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/70 p-3 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          jumpToPage(
+                                            src.page_number,
+                                            src.document_id,
+                                            {
+                                              text: src.content,
+                                              page_number: src.page_number,
+                                              filename: src.filename,
+                                              document_id: src.document_id,
+                                              match_type: src.match_type,
+                                            }
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
+                                      >
+                                        <Highlighter className="h-3 w-3" />
+                                        <span>
+                                          {src.filename
+                                            ? `${src.filename} · `
+                                            : ""}
+                                          Page {src.page_number}
+                                        </span>
+                                      </button>
+                                      {renderMatchBadge(src)}
                                     </div>
-                                    <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                                      {pct}% match
-                                    </span>
+                                    <div className="flex items-center gap-2">
+                                      <div className="h-1.5 w-14 sm:w-16 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                                        <div
+                                          className="h-full rounded-full bg-emerald-500"
+                                          style={{ width: `${pct}%` }}
+                                        />
+                                      </div>
+                                      <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                                        {pct}% match
+                                      </span>
+                                    </div>
                                   </div>
+                                  <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed whitespace-pre-wrap line-clamp-4">
+                                    {src.content}
+                                  </p>
                                 </div>
-                                <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed whitespace-pre-wrap line-clamp-4">
-                                  {src.content}
-                                </p>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </details>
-                    )}
+                              );
+                            })}
+                          </div>
+                        </details>
+                      )}
 
-                    {renderMetricsBar(msg.metrics)}
-                  </div>
-                )}
+                      {renderMetricsBar(msg.metrics)}
+                    </div>
+                  )}
 
-                {msg.role === "user" && (
-                  <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-600/20">
-                    <User className="h-4 w-4 text-blue-600 dark:text-blue-300" />
-                  </div>
-                )}
-              </div>
-            ))}
+                  {msg.role === "user" && (
+                    <div className="mt-0.5 hidden sm:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-600/20">
+                      <User className="h-4 w-4 text-blue-600 dark:text-blue-300" />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
 
             {isLoading && (
               <div className="flex gap-2.5 sm:gap-3 justify-start">
@@ -1720,7 +2134,7 @@ export default function Home() {
 
             <div className="flex items-center gap-1 shrink-0">
               <a
-                href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}`}
+                href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}${pdfSearchHash}`}
                 target="_blank"
                 rel="noreferrer"
                 title="Open preview in new tab"
@@ -1739,9 +2153,54 @@ export default function Home() {
             </div>
           </div>
 
+          {highlightedQuote && (
+            <div className="shrink-0 border-b border-amber-200 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/10 px-4 py-2.5">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Highlighter className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                    Highlighted Excerpt · p. {highlightedQuote.page_number}
+                  </span>
+                  {renderMatchBadge(highlightedQuote)}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleCopyQuote(highlightedQuote.text)}
+                    title="Copy quote for Ctrl+F search"
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-200/60 dark:hover:bg-amber-500/20 transition cursor-pointer"
+                  >
+                    {copiedQuote ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHighlightedQuote(null)}
+                    aria-label="Dismiss highlighted quote"
+                    className="rounded p-0.5 text-amber-700/70 hover:text-amber-900 dark:text-amber-300/70 dark:hover:text-amber-100 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] leading-relaxed text-amber-950/90 dark:text-amber-100/90 line-clamp-3 border-l-2 border-amber-400 dark:border-amber-500/70 pl-2.5">
+                {highlightedQuote.text}
+              </p>
+            </div>
+          )}
+
           <iframe
             key={`${viewerDoc.id}-${pdfPage}-${pdfJumpKey}`}
-            src={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}&view=FitH`}
+            src={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}&view=FitH${pdfSearchHash}`}
             title={viewerDoc.filename}
             className={`hidden md:block w-full flex-1 h-full min-h-0 border-0 bg-zinc-100 dark:bg-zinc-900 ${
               isResizing ? "pointer-events-none" : ""
@@ -1764,7 +2223,7 @@ export default function Home() {
               .
             </p>
             <a
-              href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}`}
+              href={`${API_BASE}/documents/${viewerDoc.id}/file?preview=1#page=${pdfPage}${pdfSearchHash}`}
               target="_blank"
               rel="noreferrer"
               className="mt-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 px-5 py-2.5 text-sm font-medium text-white shadow-sm transition"
