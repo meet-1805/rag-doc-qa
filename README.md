@@ -57,7 +57,17 @@ Optimizations including **FlashRank startup pre-warming** and **Hybrid RRF tunin
 - **`frontend`** (Next.js / React): Responsive chat workspace, Study & Research mode chips, Interactive Quiz UI, source manager modal, multi-doc citation parser, and resizable split-pane PDF viewer with quote highlighting.
 
 ## Evaluation
-Run the automated evaluation suite against the live database to measure Hit@K, MRR before vs. after FlashRank reranking, citation accuracy, and unanswerable refusal rate:
+### Latest Eval Results (`n=3`, `candidate_k=20`, `top_k=5`)
+
+| Metric | Score |
+| :--- | :---: |
+| **Hit@5 (before rerank)** | `2/2 (100%)` |
+| **Hit@5 (after rerank)** | `2/2 (100%)` |
+| **MRR@5 (before rerank)** | `0.750` |
+| **MRR@5 (after rerank)** | `1.000` |
+| **Citation accuracy** | `2/2 (100%)` |
+| **Refusal accuracy** | `1/1 (100%)` |
+
 
 ```bash
 docker compose exec backend python eval.py --dataset eval_dataset.json --top-k 5
