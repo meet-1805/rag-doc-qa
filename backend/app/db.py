@@ -206,6 +206,8 @@ def search_similar_chunks(
     """
     Hybrid search combining pgvector cosine similarity with PostgreSQL
     full-text keyword search via Reciprocal Rank Fusion (RRF).
+    Tags each returned chunk with match_type ('hybrid' | 'vector' | 'fts'),
+    vector_rank, fts_rank, and rrf_score.
     """
     embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
     candidate_limit = max(top_k * 4, 20)
@@ -287,24 +289,54 @@ def search_similar_chunks(
         }
 
     if not keyword_rows:
-        return [_row_to_dict(row) for row in vector_rows[:top_k]]
+        results = []
+        for rank, row in enumerate(vector_rows[:top_k], start=1):
+            item = _row_to_dict(row)
+            item["vector_rank"] = rank
+            item["fts_rank"] = None
+            item["rrf_score"] = round(1.0 / (rrf_k + rank), 6)
+            item["match_type"] = "vector"
+            results.append(item)
+        return results
 
     chunks_by_id: dict[int, dict] = {}
     rrf_scores: dict[int, float] = {}
+    vector_ranks: dict[int, int] = {}
+    fts_ranks: dict[int, int] = {}
 
     for rank, row in enumerate(vector_rows, start=1):
         chunk_id = row[0]
         chunks_by_id[chunk_id] = _row_to_dict(row)
+        vector_ranks[chunk_id] = rank
         rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + 1.0 / (rrf_k + rank)
 
     for rank, row in enumerate(keyword_rows, start=1):
         chunk_id = row[0]
         if chunk_id not in chunks_by_id:
             chunks_by_id[chunk_id] = _row_to_dict(row)
+        fts_ranks[chunk_id] = rank
         rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + 1.0 / (rrf_k + rank)
 
     ranked_ids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)
-    return [chunks_by_id[cid] for cid in ranked_ids[:top_k]]
+    results = []
+    for cid in ranked_ids[:top_k]:
+        v_rank = vector_ranks.get(cid)
+        f_rank = fts_ranks.get(cid)
+        if v_rank is not None and f_rank is not None:
+            match_type = "hybrid"
+        elif v_rank is not None:
+            match_type = "vector"
+        else:
+            match_type = "fts"
+
+        item = chunks_by_id[cid]
+        item["vector_rank"] = v_rank
+        item["fts_rank"] = f_rank
+        item["rrf_score"] = round(rrf_scores[cid], 6)
+        item["match_type"] = match_type
+        results.append(item)
+
+    return results
 
 
 # ---------------- Chat Sessions ----------------

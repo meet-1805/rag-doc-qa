@@ -34,6 +34,8 @@ import {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
 
+type MatchType = "hybrid" | "vector" | "fts";
+
 interface DocumentItem {
   id: number;
   filename: string;
@@ -54,12 +56,26 @@ interface SourceChunk {
   page_number: number;
   similarity: number;
   content: string;
+  match_type?: MatchType;
+  vector_rank?: number | null;
+  fts_rank?: number | null;
+  rrf_score?: number;
+}
+
+interface ChatMetrics {
+  retrieval_ms: number;
+  rerank_ms: number;
+  ttft_ms: number | null;
+  total_ms: number;
+  mode?: "single" | "multi";
+  sources_count?: number;
 }
 
 interface ChatMessage {
   role: "user" | "assistant";
   text: string;
   sources?: SourceChunk[];
+  metrics?: ChatMetrics;
 }
 
 const STARTER_PROMPTS = [
@@ -85,6 +101,60 @@ function linkifyCitations(text: string): string {
     const pages = match.match(/\d+/g) ?? [];
     return pages.map((p) => `[p. ${p}](#page-${p})`).join(" ");
   });
+}
+
+function renderMatchBadge(src: SourceChunk) {
+  const matchType = src.match_type;
+  if (!matchType) return null;
+
+  const styles: Record<MatchType, string> = {
+    hybrid:
+      "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+    vector:
+      "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30",
+    fts: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
+  };
+  const labels: Record<MatchType, string> = {
+    hybrid: "Hybrid (RRF)",
+    vector: "Vector",
+    fts: "FTS",
+  };
+
+  const titleParts: string[] = [];
+  if (src.vector_rank != null) titleParts.push(`Vector #${src.vector_rank}`);
+  if (src.fts_rank != null) titleParts.push(`FTS #${src.fts_rank}`);
+  if (src.rrf_score != null) titleParts.push(`RRF ${src.rrf_score.toFixed(4)}`);
+
+  return (
+    <span
+      title={titleParts.join(" · ") || undefined}
+      className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none ${styles[matchType]}`}
+    >
+      {labels[matchType]}
+    </span>
+  );
+}
+
+function renderMetricsBar(metrics?: ChatMetrics) {
+  if (!metrics) return null;
+  return (
+    <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+      <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
+        Retrieval: <span className="font-medium text-zinc-700 dark:text-zinc-300">{metrics.retrieval_ms}ms</span>
+      </span>
+      <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
+        Rerank: <span className="font-medium text-zinc-700 dark:text-zinc-300">{metrics.rerank_ms}ms</span>
+      </span>
+      {metrics.ttft_ms !== null && (
+        <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
+          TTFT: <span className="font-medium text-zinc-700 dark:text-zinc-300">{metrics.ttft_ms}ms</span>
+        </span>
+      )}
+      <span className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-1.5 py-0.5">
+        Total: <span className="font-medium text-zinc-700 dark:text-zinc-300">{(metrics.total_ms / 1000).toFixed(2)}s</span>
+      </span>
+    </div>
+  );
 }
 
 export default function Home() {
@@ -623,6 +693,8 @@ export default function Home() {
           } else if (eventName === "token") {
             setIsLoading(false);
             updateAssistant((msg) => ({ ...msg, text: msg.text + payload.text }));
+          } else if (eventName === "metrics") {
+            updateAssistant((msg) => ({ ...msg, metrics: payload as ChatMetrics }));
           } else if (eventName === "title") {
             setSessions((prev) =>
               prev.map((s) =>
@@ -1299,13 +1371,16 @@ export default function Home() {
                                 className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/70 p-3 text-xs"
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToPage(src.page_number, src.document_id)}
-                                    className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
-                                  >
-                                    {src.filename ? `${src.filename} · ` : ""}Page {src.page_number}
-                                  </button>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToPage(src.page_number, src.document_id)}
+                                      className="inline-flex items-center gap-1 rounded-md bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 hover:bg-blue-100 dark:hover:bg-blue-500/20 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 transition cursor-pointer"
+                                    >
+                                      {src.filename ? `${src.filename} · ` : ""}Page {src.page_number}
+                                    </button>
+                                    {renderMatchBadge(src)}
+                                  </div>
                                   <div className="flex items-center gap-2">
                                     <div className="h-1.5 w-14 sm:w-16 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
                                       <div
@@ -1327,6 +1402,8 @@ export default function Home() {
                         </div>
                       </details>
                     )}
+
+                    {renderMetricsBar(msg.metrics)}
                   </div>
                 )}
 
