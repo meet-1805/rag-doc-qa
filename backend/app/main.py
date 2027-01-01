@@ -81,11 +81,9 @@ app.add_middleware(
 
 @app.middleware("http")
 async def security_and_rate_limit(request: Request, call_next):
-    # Skip health checks and CORS preflight
     if request.method == "OPTIONS" or request.url.path == "/health":
         return await call_next(request)
 
-    # Optional Basic Auth (active only when both env vars are set)
     if BASIC_AUTH_USER and BASIC_AUTH_PASS:
         auth_header = request.headers.get("Authorization", "")
         if not auth_header.startswith("Basic "):
@@ -113,7 +111,6 @@ async def security_and_rate_limit(request: Request, call_next):
                 headers={"WWW-Authenticate": "Basic"},
             )
 
-    # Per-IP sliding-window rate limit
     if RATE_LIMIT_PER_MIN > 0:
         client_ip = (
             request.headers.get("x-forwarded-for", "").split(",")[0].strip()
@@ -142,6 +139,12 @@ def on_startup():
         init_fts_index()
     except Exception as e:
         print(f"[STARTUP] FTS index init skipped: {e}")
+    try:
+        t0 = time.perf_counter()
+        rerank_chunks("startup warmup query", [{"content": "FlashRank model warmup."}], top_k=1)
+        print(f"[STARTUP] FlashRank pre-warmed in {(time.perf_counter() - t0) * 1000:.1f}ms")
+    except Exception as e:
+        print(f"[STARTUP] FlashRank warmup skipped: {e}")
 
 
 class CreateSessionRequest(BaseModel):
@@ -244,7 +247,6 @@ async def api_upload_document(file: UploadFile = File(...)):
         content = await file.read()
         temp_path.write_bytes(content)
 
-        # Convert .docx at upload time so extracted page numbers match the preview PDF 1:1
         if ext == ".docx":
             result = subprocess.run(
                 [
@@ -509,6 +511,14 @@ def api_ask_stream(req: AskRequest):
                     yield _sse_event("token", {"text": token})
 
             total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+            metrics_payload = {
+                "retrieval_ms": retrieval_ms,
+                "rerank_ms": rerank_ms,
+                "ttft_ms": ttft_ms,
+                "total_ms": total_ms,
+                "mode": "multi" if is_multi else "single",
+                "sources_count": len(deduped_sources),
+            }
 
             if session_id:
                 save_chat_message(
@@ -517,6 +527,7 @@ def api_ask_stream(req: AskRequest):
                     sources=deduped_sources,
                     document_id=req.document_id,
                     session_id=session_id,
+                    metrics=metrics_payload,
                 )
 
                 if is_first_message:
@@ -526,17 +537,7 @@ def api_ask_stream(req: AskRequest):
                         update_chat_session(session_id=session_id, title=new_title)
                         yield _sse_event("title", {"session_id": session_id, "title": new_title})
 
-            yield _sse_event(
-                "metrics",
-                {
-                    "retrieval_ms": retrieval_ms,
-                    "rerank_ms": rerank_ms,
-                    "ttft_ms": ttft_ms,
-                    "total_ms": total_ms,
-                    "mode": "multi" if is_multi else "single",
-                    "sources_count": len(deduped_sources),
-                },
-            )
+            yield _sse_event("metrics", metrics_payload)
             yield _sse_event("done", {"ok": True})
         except Exception as e:
             yield _sse_event("error", {"message": str(e)})

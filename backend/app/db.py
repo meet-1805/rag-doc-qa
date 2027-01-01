@@ -96,6 +96,7 @@ def init_chat_table():
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     sources JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    metrics JSONB,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 """
@@ -104,6 +105,12 @@ def init_chat_table():
                 """
                 ALTER TABLE chat_messages
                 ADD COLUMN IF NOT EXISTS session_id INT REFERENCES chat_sessions(id) ON DELETE CASCADE;
+                """
+            )
+            cur.execute(
+                """
+                ALTER TABLE chat_messages
+                ADD COLUMN IF NOT EXISTS metrics JSONB;
                 """
             )
             cur.execute(
@@ -474,16 +481,18 @@ def save_chat_message(
     sources: list[dict] | None = None,
     document_id: int | None = None,
     session_id: int | None = None,
+    metrics: dict | None = None,
 ):
     sources_json = json.dumps(sources or [])
+    metrics_json = json.dumps(metrics) if metrics is not None else None
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO chat_messages (document_id, session_id, role, content, sources)
-                VALUES (%s, %s, %s, %s, %s::jsonb);
+                INSERT INTO chat_messages (document_id, session_id, role, content, sources, metrics)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb);
                 """,
-                (document_id, session_id, role, content, sources_json),
+                (document_id, session_id, role, content, sources_json, metrics_json),
             )
             if session_id is not None:
                 cur.execute(
@@ -502,7 +511,7 @@ def get_chat_history(
             if session_id is not None:
                 cur.execute(
                     """
-                    SELECT role, content, sources
+                    SELECT role, content, sources, metrics
                     FROM chat_messages
                     WHERE session_id = %s
                     ORDER BY id ASC;
@@ -512,7 +521,7 @@ def get_chat_history(
             elif document_id is not None:
                 cur.execute(
                     """
-                    SELECT role, content, sources
+                    SELECT role, content, sources, metrics
                     FROM chat_messages
                     WHERE document_id = %s
                     ORDER BY id ASC;
@@ -528,6 +537,7 @@ def get_chat_history(
             "role": row[0],
             "text": row[1],
             "sources": row[2] if isinstance(row[2], list) else [],
+            "metrics": row[3] if isinstance(row[3], dict) else None,
         }
         for row in rows
     ]
