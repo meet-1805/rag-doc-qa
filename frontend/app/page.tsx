@@ -125,14 +125,36 @@ const SCROLLBAR_CLASS =
   "[&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-300 dark:[&::-webkit-scrollbar-thumb]:bg-zinc-800 hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400 dark:hover:[&::-webkit-scrollbar-thumb]:bg-zinc-700";
 
 function linkifyCitations(text: string): string {
+  // Handle single-doc (1+ pages) and multi-doc (semicolon-separated) citations
+  // e.g. [Week-2.pdf, p. 14, 47, 77] or [Week-1_B (1).pdf, p. 2; Week-2.pdf, p. 14, 44]
   const withDocCitations = text.replace(
-    /\[([^\[\]]+?\.(?:pdf|docx|pptx))[,·\s-]+p\.\s*(\d+)\]/gi,
-    (_match, filename: string, page: string) => {
-      const cleanName = filename.trim();
-      return `[${cleanName}, p. ${page}](#doc-${encodeURIComponent(cleanName)}::${page})`;
+    /\[([^\[\]]*?\.(?:pdf|docx|pptx)[^\[\]]*)\]/gi,
+    (fullMatch, inner: string) => {
+      const segments = inner.split(/\s*;\s*/);
+      const links: string[] = [];
+
+      for (const seg of segments) {
+        const segMatch = seg.match(
+          /^(.+?\.(?:pdf|docx|pptx))[,·\s-]+p\.\s*([\d,\s]+)$/i
+        );
+        if (!segMatch) return fullMatch;
+
+        const cleanName = segMatch[1].trim();
+        const pages = segMatch[2].match(/\d+/g) ?? [];
+        if (pages.length === 0) return fullMatch;
+
+        for (const p of pages) {
+          links.push(
+            `[${cleanName}, p. ${p}](#doc-${encodeURIComponent(cleanName)}::${p})`
+          );
+        }
+      }
+
+      return links.length > 0 ? links.join(" ") : fullMatch;
     }
   );
 
+  // Fallback for single-doc [p. 12] / [p. 12, 14] citations
   return withDocCitations.replace(/\[p\.\s*[\d,\s\.p]+\]/gi, (match) => {
     const pages = match.match(/\d+/g) ?? [];
     return pages.map((p) => `[p. ${p}](#page-${p})`).join(" ");
