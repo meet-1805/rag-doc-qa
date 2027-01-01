@@ -10,6 +10,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Eraser,
@@ -18,6 +20,7 @@ import {
   FolderPlus,
   GitCompareArrows,
   Highlighter,
+  Layers,
   ListChecks,
   Loader2,
   Menu,
@@ -32,6 +35,7 @@ import {
   RotateCcw,
   ScrollText,
   Send,
+  Shuffle,
   Sparkles,
   Square,
   Sun,
@@ -104,6 +108,12 @@ interface QuizQuestion {
   explanation?: string;
 }
 
+interface FlashcardItem {
+  number: number;
+  front: string;
+  back: string;
+}
+
 const STARTER_PROMPTS = [
   "Summarize the main purpose of these sources",
   "What technologies or methods are used?",
@@ -141,6 +151,16 @@ const STUDY_MODES = [
       `Compare the following checked sources side by side: ${names.join(
         ", "
       )}. Present a **Markdown table** with columns for each source comparing:\n- Core Purpose / Scope\n- Key Technologies, Methods, or Concepts\n- Main Findings / Highlights\n- Limitations or Gaps\n\nFollow the table with a short **Synthesis** of where they agree and differ. Include inline citations in every cell.`,
+  },
+  {
+    id: "flashcards",
+    label: "Flashcards",
+    icon: Layers,
+    minSources: 1,
+    buildPrompt: (names: string[]) =>
+      `Using the provided excerpts from the active source(s) (${names.join(
+        ", "
+      )}), generate 6 study flashcards covering the main definitions, architectures, protocols, models, key concepts, and facts found in the excerpts. Do NOT refuse—create the 6 best flashcards strictly from the information that IS present in the excerpts.\n\nUse this exact formatting for every card:\n1. **Front:** Concise question or term\n   **Back:** Clear 1-2 sentence answer with inline citation.`,
   },
 ] as const;
 
@@ -183,12 +203,12 @@ function linkifyCitations(text: string): string {
 
 function formatUserMessage(text: string): string {
   const summaryMatch = text.match(
-    /^Create a concise Executive Summary across the active source\(s\) \(([^)]+)\)\./i
+    /^Create a concise Executive Summary across the active source\(s\) \((.+?)\)\./i
   );
   if (summaryMatch) return `Executive Summary — ${summaryMatch[1]}`;
 
   const quizMatch = text.match(
-    /^Generate a 5-question multiple-choice quiz .*? active source\(s\) \(([^)]+)\)\./i
+    /^Generate a 5-question multiple-choice quiz .*? active source\(s\) \((.+?)\)\./i
   );
   if (quizMatch) return `Quiz Generator — ${quizMatch[1]}`;
 
@@ -196,6 +216,11 @@ function formatUserMessage(text: string): string {
     /^Compare the following checked sources side by side: ([^\n]+?)\.\s*Present/i
   );
   if (compareMatch) return `Compare Sources — ${compareMatch[1]}`;
+
+  const flashcardsMatch = text.match(
+    /^Using the provided excerpts from the active source\(s\) \((.+?)\),/i
+  );
+  if (flashcardsMatch) return `Flashcards — ${flashcardsMatch[1]}`;
 
   return text;
 }
@@ -272,6 +297,30 @@ function parseInteractiveQuiz(text: string): QuizQuestion[] | null {
       explanation: ans?.explanation,
     };
   });
+}
+
+function parseFlashcards(text: string): FlashcardItem[] | null {
+  const cardRegex =
+    /(?:^|\n)\s*(?:[-*]\s*)?(?:(\d+)\.\s*)?(?:\*\*)?Front:(?:\*\*)?\s*(.+?)\s*\n\s*(?:[-*]\s*)?(?:\*\*)?Back:(?:\*\*)?\s*([\s\S]*?)(?=(?:\n\s*(?:[-*]\s*)?(?:\d+\.\s*)?(?:\*\*)?Front:(?:\*\*)?|\s*$))/gi;
+
+  const cards: FlashcardItem[] = [];
+  let match: RegExpExecArray | null;
+  let idx = 1;
+
+  while ((match = cardRegex.exec(text)) !== null) {
+    const front = match[2].replace(/\*\*/g, "").trim();
+    const back = match[3].trim();
+    if (front && back) {
+      cards.push({
+        number: match[1] ? parseInt(match[1], 10) : idx,
+        front,
+        back,
+      });
+      idx++;
+    }
+  }
+
+  return cards.length >= 2 ? cards : null;
 }
 
 function renderMatchBadge(src: {
@@ -530,6 +579,208 @@ function InteractiveQuiz({
   );
 }
 
+function InteractiveFlashcards({
+  cards,
+  onJumpPage,
+  onJumpDoc,
+}: {
+  cards: FlashcardItem[];
+  onJumpPage: (page: number) => void;
+  onJumpDoc: (filename: string, page: number) => void;
+}) {
+  const [deck, setDeck] = useState<FlashcardItem[]>(cards);
+  const [index, setIndex] = useState(0);
+  const [flipped, setFlipped] = useState(false);
+
+  const current = deck[index];
+  const progressPct = Math.round(((index + 1) / deck.length) * 100);
+
+  function goTo(nextIdx: number) {
+    setFlipped(false);
+    setIndex(nextIdx);
+  }
+
+  function handleShuffle() {
+    const shuffled = [...deck];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    setDeck(shuffled);
+    setIndex(0);
+    setFlipped(false);
+  }
+
+  function handleReset() {
+    setDeck(cards);
+    setIndex(0);
+    setFlipped(false);
+  }
+
+  if (!current) return null;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-2 pr-14">
+        <div className="flex items-center gap-2 text-xs">
+          <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+            Flashcards
+          </span>
+          <span className="rounded-full bg-blue-100 dark:bg-blue-500/20 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+            {index + 1} / {deck.length}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleShuffle}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+          >
+            <Shuffle className="h-3 w-3" />
+            <span>Shuffle</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleReset}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Reset</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+        <div
+          className="h-full rounded-full bg-blue-500 transition-all duration-300"
+          style={{ width: `${progressPct}%` }}
+        />
+      </div>
+
+      <button
+        type="button"
+        onClick={() => setFlipped((f) => !f)}
+        className={`w-full min-h-40 rounded-2xl border p-5 text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+          flipped
+            ? "border-emerald-300 dark:border-emerald-500/40 bg-emerald-50/60 dark:bg-emerald-500/10"
+            : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 hover:border-blue-300 dark:hover:border-blue-500/40"
+        }`}
+      >
+        <div className="flex items-center justify-between">
+          <span
+            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+              flipped
+                ? "bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                : "bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300"
+            }`}
+          >
+            {flipped ? "Answer" : "Question"}
+          </span>
+          <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+            Click to flip
+          </span>
+        </div>
+
+        <div className="text-sm leading-relaxed text-zinc-900 dark:text-zinc-100">
+          {flipped ? (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="space-y-1.5 [&_p]:leading-relaxed [&_strong]:font-semibold"
+            >
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  a: ({ href, children }) => {
+                    if (href && href.startsWith("#doc-")) {
+                      const raw = href.replace("#doc-", "");
+                      const [encodedName, pageStr] = raw.split("::");
+                      const docName = decodeURIComponent(encodedName);
+                      const pageNum = parseInt(pageStr, 10);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onJumpDoc(docName, pageNum)}
+                          className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                        >
+                          {children}
+                        </button>
+                      );
+                    }
+                    if (href && href.startsWith("#page-")) {
+                      const pageNum = parseInt(
+                        href.replace("#page-", ""),
+                        10
+                      );
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onJumpPage(pageNum)}
+                          className="inline-flex items-center rounded bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/25 transition cursor-pointer ml-1"
+                        >
+                          {children}
+                        </button>
+                      );
+                    }
+                    return (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline"
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
+                }}
+              >
+                {linkifyCitations(current.back)}
+              </ReactMarkdown>
+            </div>
+          ) : (
+            <p className="font-semibold text-base">{current.front}</p>
+          )}
+        </div>
+
+        <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
+          Card #{current.number}
+        </div>
+      </button>
+
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          disabled={index === 0}
+          onClick={() => goTo(index - 1)}
+          className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 transition cursor-pointer"
+        >
+          <ChevronLeft className="h-3.5 w-3.5" />
+          <span>Previous</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFlipped((f) => !f)}
+          className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 hover:bg-zinc-100 dark:hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300 transition cursor-pointer"
+        >
+          {flipped ? "Show Question" : "Reveal Answer"}
+        </button>
+
+        <button
+          type="button"
+          disabled={index === deck.length - 1}
+          onClick={() => goTo(index + 1)}
+          className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 transition cursor-pointer"
+        >
+          <span>Next</span>
+          <ChevronRight className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function AssistantMessageContent({
   msg,
   isStreamingLast,
@@ -548,11 +799,37 @@ function AssistantMessageContent({
     return parseInteractiveQuiz(msg.text);
   }, [msg.text, isStreamingLast]);
 
+  const parsedFlashcards = useMemo(() => {
+    if (isStreamingLast || parsedQuiz) return null;
+    return parseFlashcards(msg.text);
+  }, [msg.text, isStreamingLast, parsedQuiz]);
+
   if (parsedQuiz && !showRaw) {
     return (
       <div className="space-y-2">
         <InteractiveQuiz
           questions={parsedQuiz}
+          onJumpPage={(p) => onJumpPage(p, msg.sources)}
+          onJumpDoc={(f, p) => onJumpDoc(f, p, msg.sources)}
+        />
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={() => setShowRaw(true)}
+            className="text-[11px] font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline cursor-pointer"
+          >
+            View raw text
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (parsedFlashcards && !showRaw) {
+    return (
+      <div className="space-y-2">
+        <InteractiveFlashcards
+          cards={parsedFlashcards}
           onJumpPage={(p) => onJumpPage(p, msg.sources)}
           onJumpDoc={(f, p) => onJumpDoc(f, p, msg.sources)}
         />
@@ -580,6 +857,19 @@ function AssistantMessageContent({
           >
             <ListChecks className="h-3 w-3" />
             <span>Switch to Interactive Quiz</span>
+          </button>
+        </div>
+      )}
+
+      {parsedFlashcards && showRaw && (
+        <div className="flex justify-end mb-1 pr-14">
+          <button
+            type="button"
+            onClick={() => setShowRaw(false)}
+            className="inline-flex items-center gap-1 rounded-md border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/15 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 cursor-pointer"
+          >
+            <Layers className="h-3 w-3" />
+            <span>Switch to Interactive Flashcards</span>
           </button>
         </div>
       )}
