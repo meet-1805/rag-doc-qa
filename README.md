@@ -57,17 +57,18 @@ Optimizations including **FlashRank startup pre-warming** and **Hybrid RRF tunin
 - **`frontend`** (Next.js / React): Responsive chat workspace, Study & Research mode chips, Interactive Quiz UI, source manager modal, multi-doc citation parser, and resizable split-pane PDF viewer with quote highlighting.
 
 ## Evaluation
-### Latest Eval Results (`n=3`, `candidate_k=20`, `top_k=5`)
+### Latest Eval Results (`n=12`: 10 answerable, 2 unanswerable, `candidate_k=20`, `top_k=5`)
 
-| Metric | Score |
-| :--- | :---: |
-| **Hit@5 (before rerank)** | `2/2 (100%)` |
-| **Hit@5 (after rerank)** | `2/2 (100%)` |
-| **MRR@5 (before rerank)** | `0.750` |
-| **MRR@5 (after rerank)** | `1.000` |
-| **Citation accuracy** | `2/2 (100%)` |
-| **Refusal accuracy** | `1/1 (100%)` |
+Fusing Hybrid RRF rank with FlashRank rank (`RERANK_WEIGHT=0.45`) recovered full Hit@5 and Citation accuracy compared to pure FlashRank reranking:
 
+| Metric | Pure FlashRank | Fused RRF + FlashRank |
+| :--- | :---: | :---: |
+| **Hit@5 (before rerank)** | `10/10 (100%)` | `10/10 (100%)` |
+| **Hit@5 (after rerank)** | `9/10 (90%)` | **`10/10 (100%)`** |
+| **MRR@5 (before rerank)** | `0.850` | `0.850` |
+| **MRR@5 (after rerank)** | `0.745` | **`0.808`** |
+| **Citation accuracy** | `8/10 (80%)` | **`10/10 (100%)`** |
+| **Refusal accuracy** | `2/2 (100%)` | `2/2 (100%)` |
 
 ```bash
 docker compose exec backend python eval.py --dataset eval_dataset.json --top-k 5

@@ -16,5 +16,59 @@
     "document_ids": [1],
     "expected_pages": [],
     "answerable": false
+  },
+  {
+    "question": "How many connected devices did Ericsson project?",
+    "document_ids": [3],
+    "expected_pages": [2],
+    "answerable": true
+  },
+  {
+    "question": "How does RPL handle packet processing, forwarding, and routing optimization in LLNs?",
+    "document_ids": [1],
+    "expected_pages": [14],
+    "answerable": true
+  },
+  {
+    "question": "What conditions is MQTT specifically designed for?",
+    "document_ids": [1],
+    "expected_pages": [27],
+    "answerable": true
+  },
+  {
+    "question": "What controls the publish-subscribe messaging pattern in MQTT?",
+    "document_ids": [1],
+    "expected_pages": [27],
+    "answerable": true
+  },
+  {
+    "question": "Who authored the presentation titled 'Basics of IoT Networking – Part III'?",
+    "document_ids": [1],
+    "expected_pages": [39],
+    "answerable": true
+  },
+  {
+    "question": "What does the at-most-once delivery guarantee mean?",
+    "document_ids": [1],
+    "expected_pages": [65],
+    "answerable": true
+  },
+  {
+    "question": "How does CoAP function compared to HTTP?",
+    "document_ids": [1],
+    "expected_pages": [47],
+    "answerable": true
+  },
+  {
+    "question": "How do the documents differ in their focus on IoT macro-trends, networking protocols, and cloud SLAs?",
+    "document_ids": [3, 1, 4],
+    "expected_pages": [2, 14, 79, 113],
+    "answerable": true
+  },
+  {
+    "question": "What is the exact retail price in USD of the recommended commercial IoT gateway hardware?",
+    "document_ids": [1],
+    "expected_pages": [],
+    "answerable": false
   }
 ]
