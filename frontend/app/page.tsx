@@ -241,6 +241,11 @@ function slugifyFilename(title: string): string {
   );
 }
 
+function escapeCsvCell(value: string): string {
+  const normalized = value.replace(/\r?\n/g, " ").trim();
+  return `"${normalized.replace(/"/g, '""')}"`;
+}
+
 function parseInteractiveQuiz(text: string): QuizQuestion[] | null {
   const keySplit = text.split(/(?:^|\n)(?:#{1,4}\s*|\*\*\s*)Answer Key\b[^\n]*/i);
   if (keySplit.length < 2) return null;
@@ -595,6 +600,40 @@ function InteractiveFlashcards({
   const current = deck[index];
   const progressPct = Math.round(((index + 1) / deck.length) * 100);
 
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        setIndex((i) => {
+          if (i <= 0) return i;
+          setFlipped(false);
+          return i - 1;
+        });
+      } else if (e.key === "ArrowRight") {
+        setIndex((i) => {
+          if (i >= deck.length - 1) return i;
+          setFlipped(false);
+          return i + 1;
+        });
+      } else if (e.key === " ") {
+        e.preventDefault();
+        setFlipped((f) => !f);
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [deck.length]);
+
   function goTo(nextIdx: number) {
     setFlipped(false);
     setIndex(nextIdx);
@@ -617,11 +656,28 @@ function InteractiveFlashcards({
     setFlipped(false);
   }
 
+  function handleExportCsv() {
+    const header = `"Front","Back"`;
+    const rows = deck.map(
+      (c) => `${escapeCsvCell(c.front)},${escapeCsvCell(c.back)}`
+    );
+    const csvContent = `\uFEFF${[header, ...rows].join("\n")}`;
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "flashcards-anki.csv";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
   if (!current) return null;
 
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-2 pr-14">
+    <div className="space-y-3 pt-5">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-2">
         <div className="flex items-center gap-2 text-xs">
           <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" />
           <span className="font-semibold text-zinc-900 dark:text-zinc-100">
@@ -632,6 +688,15 @@ function InteractiveFlashcards({
           </span>
         </div>
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            title="Export deck as Anki-ready CSV"
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+          >
+            <Download className="h-3 w-3" />
+            <span>CSV</span>
+          </button>
           <button
             type="button"
             onClick={handleShuffle}
@@ -678,7 +743,7 @@ function InteractiveFlashcards({
             {flipped ? "Answer" : "Question"}
           </span>
           <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
-            Click to flip
+            Click or press Space to flip
           </span>
         </div>
 
@@ -743,8 +808,9 @@ function InteractiveFlashcards({
           )}
         </div>
 
-        <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
-          Card #{current.number}
+        <div className="flex items-center justify-between text-[11px] text-zinc-400 dark:text-zinc-500">
+          <span>Card #{current.number}</span>
+          <span className="hidden sm:inline">← / → to navigate</span>
         </div>
       </button>
 
