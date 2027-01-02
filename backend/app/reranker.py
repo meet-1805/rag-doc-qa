@@ -8,8 +8,8 @@ _ranker_lock = threading.Lock()
 _load_failed = False
 
 # Balance between original Hybrid RRF order and FlashRank rerank order.
-# 0.0 = pure Hybrid RRF, 1.0 = pure FlashRank, 0.45 = slightly favor Hybrid RRF.
-RERANK_WEIGHT = float(os.getenv("RERANK_WEIGHT", "0.45"))
+# 0.0 = pure Hybrid RRF, 1.0 = pure FlashRank, 0.25 = slightly favor Hybrid RRF.
+RERANK_WEIGHT = float(os.getenv("RERANK_WEIGHT", "0.25"))
 RERANK_RRF_K = int(os.getenv("RERANK_RRF_K", "20"))
 RERANK_MAX_CANDIDATES = int(os.getenv("RERANK_MAX_CANDIDATES", "12"))
 RERANK_CACHE_MAX_SIZE = int(os.getenv("RERANK_CACHE_MAX_SIZE", "512"))
