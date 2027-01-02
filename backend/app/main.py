@@ -28,6 +28,7 @@ from app.db import (
     init_fts_index,
     list_chat_sessions,
     list_documents,
+    sample_document_chunks,
     save_chat_message,
     save_document_and_chunks,
     search_similar_chunks,
@@ -57,6 +58,8 @@ MEDIA_TYPES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
+
+STUDY_MODES = {"summary", "quiz", "compare", "flashcards"}
 
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
 BASIC_AUTH_USER = os.getenv("BASIC_AUTH_USER", "").strip()
@@ -176,6 +179,7 @@ class AskRequest(BaseModel):
     question: str
     top_k: int = 5
     min_similarity: float = 0.25
+    mode: str | None = None
 
 
 def _dedupe_chunks(chunks: list[dict]) -> list[dict]:
@@ -436,92 +440,120 @@ def api_ask_stream(req: AskRequest):
         is_multi = False
 
         try:
-            sub_questions = split_questions(question)
-            is_multi = len(sub_questions) > 1
+            study_mode = (req.mode or "").strip().lower()
+            is_study_mode = study_mode in STUDY_MODES
 
-            if is_multi:
-                per_q_top_k = max(4, min(6, req.top_k))
-                candidate_k = max(16, per_q_top_k * 3)
-                q_embeddings = embed_texts(sub_questions, task_type="RETRIEVAL_QUERY")
-
-                def _retrieve_one(args: tuple[str, list[float]]) -> tuple[list[dict], float, float]:
-                    sq, sq_emb = args
-                    t0 = time.perf_counter()
-                    chunks = search_similar_chunks(
-                        query_embedding=sq_emb,
-                        document_id=req.document_id,
-                        document_ids=req.document_ids,
-                        top_k=candidate_k,
-                        query_text=sq,
-                    )
-                    r_ms = (time.perf_counter() - t0) * 1000
-
-                    filtered = [c for c in chunks if c["similarity"] >= req.min_similarity]
-                    pool = filtered if filtered else chunks
-
-                    t1 = time.perf_counter()
-                    reranked = rerank_chunks(sq, pool, top_k=per_q_top_k)
-                    rr_ms = (time.perf_counter() - t1) * 1000
-                    return reranked, r_ms, rr_ms
-
-                max_workers = min(len(sub_questions), 6)
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    results = list(executor.map(_retrieve_one, zip(sub_questions, q_embeddings)))
-
-                per_q_chunks = [r[0] for r in results]
-                retrieval_ms = round(max((r[1] for r in results), default=0.0), 1)
-                rerank_ms = round(max((r[2] for r in results), default=0.0), 1)
-
-                for chosen in per_q_chunks:
-                    all_sources.extend(chosen)
-
-                deduped_sources = _dedupe_chunks(all_sources)
-                yield _sse_event("sources", {"sources": deduped_sources})
-
-                for idx, (sq, sq_chunks) in enumerate(zip(sub_questions, per_q_chunks), start=1):
-                    clean_sq = re.sub(r"^\d+[\.\)]\s*", "", sq).strip()
-                    header = f"{'' if idx == 1 else '\n\n'}### {idx}. {clean_sq}\n\n"
-                    if not first_token_seen:
-                        first_token_seen = True
-                        ttft_ms = round((time.perf_counter() - t_start) * 1000, 1)
-                    full_answer += header
-                    yield _sse_event("token", {"text": header})
-
-                    for token in stream_answer_question(sq, sq_chunks, history=None):
-                        full_answer += token
-                        yield _sse_event("token", {"text": token})
-            else:
-                standalone_q = rewrite_query_with_history(question, history) if history else question
-                final_k = max(6, req.top_k)
-                candidate_k = max(20, final_k * 3)
-                query_embedding = embed_texts([standalone_q], task_type="RETRIEVAL_QUERY")[0]
-
+            if is_study_mode:
                 t0 = time.perf_counter()
-                chunks = search_similar_chunks(
-                    query_embedding=query_embedding,
+                sampled = sample_document_chunks(
                     document_id=req.document_id,
                     document_ids=req.document_ids,
-                    top_k=candidate_k,
-                    query_text=standalone_q,
+                    max_chunks=max(12, min(24, req.top_k * 2)),
                 )
                 retrieval_ms = round((time.perf_counter() - t0) * 1000, 1)
+                rerank_ms = 0.0
 
-                filtered = [c for c in chunks if c["similarity"] >= req.min_similarity]
-                pool = filtered if filtered else chunks
-
-                t1 = time.perf_counter()
-                reranked = rerank_chunks(standalone_q, pool, top_k=final_k)
-                rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
-
-                deduped_sources = _dedupe_chunks(reranked)
+                deduped_sources = _dedupe_chunks(sampled)
                 yield _sse_event("sources", {"sources": deduped_sources})
 
-                for token in stream_answer_question(question, deduped_sources, history=history):
+                for token in stream_answer_question(
+                    question,
+                    deduped_sources,
+                    history=None,
+                    study_mode=study_mode,
+                ):
                     if not first_token_seen:
                         first_token_seen = True
                         ttft_ms = round((time.perf_counter() - t_start) * 1000, 1)
                     full_answer += token
                     yield _sse_event("token", {"text": token})
+            else:
+                sub_questions = split_questions(question)
+                is_multi = len(sub_questions) > 1
+
+                if is_multi:
+                    per_q_top_k = max(4, min(6, req.top_k))
+                    candidate_k = max(16, per_q_top_k * 3)
+                    q_embeddings = embed_texts(sub_questions, task_type="RETRIEVAL_QUERY")
+
+                    def _retrieve_one(args: tuple[str, list[float]]) -> tuple[list[dict], float, float]:
+                        sq, sq_emb = args
+                        t0 = time.perf_counter()
+                        chunks = search_similar_chunks(
+                            query_embedding=sq_emb,
+                            document_id=req.document_id,
+                            document_ids=req.document_ids,
+                            top_k=candidate_k,
+                            query_text=sq,
+                        )
+                        r_ms = (time.perf_counter() - t0) * 1000
+
+                        filtered = [c for c in chunks if c["similarity"] >= req.min_similarity]
+                        pool = filtered if filtered else chunks
+
+                        t1 = time.perf_counter()
+                        reranked = rerank_chunks(sq, pool, top_k=per_q_top_k)
+                        rr_ms = (time.perf_counter() - t1) * 1000
+                        return reranked, r_ms, rr_ms
+
+                    max_workers = min(len(sub_questions), 6)
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        results = list(executor.map(_retrieve_one, zip(sub_questions, q_embeddings)))
+
+                    per_q_chunks = [r[0] for r in results]
+                    retrieval_ms = round(max((r[1] for r in results), default=0.0), 1)
+                    rerank_ms = round(max((r[2] for r in results), default=0.0), 1)
+
+                    for chosen in per_q_chunks:
+                        all_sources.extend(chosen)
+
+                    deduped_sources = _dedupe_chunks(all_sources)
+                    yield _sse_event("sources", {"sources": deduped_sources})
+
+                    for idx, (sq, sq_chunks) in enumerate(zip(sub_questions, per_q_chunks), start=1):
+                        clean_sq = re.sub(r"^\d+[\.\)]\s*", "", sq).strip()
+                        header = f"{'' if idx == 1 else '\n\n'}### {idx}. {clean_sq}\n\n"
+                        if not first_token_seen:
+                            first_token_seen = True
+                            ttft_ms = round((time.perf_counter() - t_start) * 1000, 1)
+                        full_answer += header
+                        yield _sse_event("token", {"text": header})
+
+                        for token in stream_answer_question(sq, sq_chunks, history=None):
+                            full_answer += token
+                            yield _sse_event("token", {"text": token})
+                else:
+                    standalone_q = rewrite_query_with_history(question, history) if history else question
+                    final_k = max(6, req.top_k)
+                    candidate_k = max(20, final_k * 3)
+                    query_embedding = embed_texts([standalone_q], task_type="RETRIEVAL_QUERY")[0]
+
+                    t0 = time.perf_counter()
+                    chunks = search_similar_chunks(
+                        query_embedding=query_embedding,
+                        document_id=req.document_id,
+                        document_ids=req.document_ids,
+                        top_k=candidate_k,
+                        query_text=standalone_q,
+                    )
+                    retrieval_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+                    filtered = [c for c in chunks if c["similarity"] >= req.min_similarity]
+                    pool = filtered if filtered else chunks
+
+                    t1 = time.perf_counter()
+                    reranked = rerank_chunks(standalone_q, pool, top_k=final_k)
+                    rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
+
+                    deduped_sources = _dedupe_chunks(reranked)
+                    yield _sse_event("sources", {"sources": deduped_sources})
+
+                    for token in stream_answer_question(question, deduped_sources, history=history):
+                        if not first_token_seen:
+                            first_token_seen = True
+                            ttft_ms = round((time.perf_counter() - t_start) * 1000, 1)
+                        full_answer += token
+                        yield _sse_event("token", {"text": token})
 
             total_ms = round((time.perf_counter() - t_start) * 1000, 1)
             metrics_payload = {
@@ -529,7 +561,7 @@ def api_ask_stream(req: AskRequest):
                 "rerank_ms": rerank_ms,
                 "ttft_ms": ttft_ms,
                 "total_ms": total_ms,
-                "mode": "multi" if is_multi else "single",
+                "mode": study_mode if is_study_mode else ("multi" if is_multi else "single"),
                 "sources_count": len(deduped_sources),
             }
 

@@ -30,6 +30,21 @@ Citation rules:
 - If the context does not contain the answer, say: "I couldn't find the answer in this document."
 - Do not make up facts or use outside knowledge."""
 
+STUDY_SYSTEM_PROMPT = """You are a helpful, accurate document study assistant.
+You are given evenly sampled excerpts spanning the user's active document(s).
+Complete the requested study task (Executive Summary, Quiz, Source Comparison, or Flashcards) using ONLY the information present in the provided excerpts.
+
+Rules:
+- Do NOT refuse with "I couldn't find the answer in this document." Build the best, most accurate output strictly from what IS present in the excerpts.
+- Use clean Markdown (**bold** section titles, bullet lists, numbered lists, tables for comparisons).
+- When outputting a Markdown table, put a blank line before the table and keep each row on its own line. Never use HTML tags like `<br>` inside Markdown tables.
+- Do NOT wrap text, pipelines, flows, or diagrams in LaTeX. Always use plain Unicode arrows (`→`) instead.
+- Cite sources inline whenever you state a fact:
+  - Single document: cite as [p. 3].
+  - Multiple documents: ALWAYS include the exact filename like [Week-8.pdf, p. 4].
+- Follow the exact formatting requested in the user's prompt.
+- Do not make up facts or use outside knowledge."""
+
 REWRITE_PROMPT = """Rewrite the user's latest question into a clear, standalone search query using the recent conversation history.
 Resolve pronouns like "it", "this", "that", or "they" using the previous messages.
 Keep the rewritten query concise and focused on the topic being asked about.
@@ -253,8 +268,14 @@ def stream_answer_question(
     chunks: list[dict],
     history: list[dict] | None = None,
     max_retries: int = 3,
+    study_mode: str | None = None,
 ) -> Iterator[str]:
-    prompt = _build_prompt(question, chunks, history=history)
+    prompt = _build_prompt(
+        question,
+        chunks,
+        history=None if study_mode else history,
+    )
+    sys_prompt = STUDY_SYSTEM_PROMPT if study_mode else SYSTEM_PROMPT
     client = get_client()
     last_error = None
 
@@ -267,7 +288,7 @@ def stream_answer_question(
                     model=model_name,
                     contents=prompt,
                     config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
+                        system_instruction=sys_prompt,
                         temperature=0.2,
                         http_options=types.HttpOptions(timeout=25000),
                     ),

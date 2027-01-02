@@ -48,7 +48,7 @@ import {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
 
-type MatchType = "hybrid" | "vector" | "fts";
+type MatchType = "hybrid" | "vector" | "fts" | "sampled";
 
 interface DocumentItem {
   id: number;
@@ -81,7 +81,7 @@ interface ChatMetrics {
   rerank_ms: number;
   ttft_ms: number | null;
   total_ms: number;
-  mode?: "single" | "multi";
+  mode?: "single" | "multi" | "summary" | "quiz" | "compare" | "flashcards";
   sources_count?: number;
 }
 
@@ -343,11 +343,14 @@ function renderMatchBadge(src: {
     vector:
       "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30",
     fts: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
+    sampled:
+      "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30",
   };
   const labels: Record<MatchType, string> = {
     hybrid: "Hybrid (RRF)",
     vector: "Vector",
     fts: "FTS",
+    sampled: "Sampled",
   };
 
   const titleParts: string[] = [];
@@ -1591,7 +1594,7 @@ export default function Home() {
     }
   }
 
-  async function submitQuestion(rawQuestion: string) {
+  async function submitQuestion(rawQuestion: string, mode?: string) {
     const trimmed = rawQuestion.trim();
     if (!trimmed || !canChat || isBusy) return;
 
@@ -1647,6 +1650,7 @@ export default function Home() {
           question: trimmed,
           top_k: dynamicTopK,
           min_similarity: 0.25,
+          ...(mode ? { mode } : {}),
         }),
       });
 
@@ -2498,7 +2502,8 @@ export default function Home() {
                       submitQuestion(
                         mode.buildPrompt(
                           activeSearchSources.map((d) => d.filename)
-                        )
+                        ),
+                        mode.id
                       )
                     }
                     className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 hover:border-blue-300 dark:hover:border-blue-500/40 hover:bg-blue-50/60 dark:hover:bg-blue-500/10 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-40 disabled:cursor-not-allowed px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 transition cursor-pointer"

@@ -346,6 +346,79 @@ def search_similar_chunks(
     return results
 
 
+def sample_document_chunks(
+    document_id: int | None = None,
+    document_ids: list[int] | None = None,
+    max_chunks: int = 18,
+) -> list[dict]:
+    """
+    Evenly sample chunks across each active document (start -> middle -> end)
+    using Postgres window functions. Used by Study Modes so summaries, quizzes,
+    comparisons, and flashcards cover the whole document instead of only top-k matches.
+    """
+    if document_ids is not None:
+        if len(document_ids) == 0:
+            return []
+        doc_ids = document_ids
+        where_sql = "dc.document_id = ANY(%s)"
+        where_param = (doc_ids,)
+    elif document_id is not None:
+        doc_ids = [document_id]
+        where_sql = "dc.document_id = %s"
+        where_param = (document_id,)
+    else:
+        return []
+
+    per_doc = max(4, min(12, max_chunks // max(1, len(doc_ids))))
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                WITH ranked AS (
+                    SELECT
+                        dc.document_id,
+                        d.filename,
+                        dc.page_number,
+                        dc.content,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY dc.document_id
+                            ORDER BY dc.page_number ASC, dc.chunk_index ASC, dc.id ASC
+                        ) AS rn,
+                        COUNT(*) OVER (PARTITION BY dc.document_id) AS total
+                    FROM document_chunks dc
+                    JOIN documents d ON d.id = dc.document_id
+                    WHERE {where_sql}
+                )
+                SELECT document_id, filename, page_number, content
+                FROM ranked
+                WHERE total <= %s
+                   OR rn = 1
+                   OR rn = total
+                   OR ((rn - 1) * (%s - 1)) / GREATEST(total - 1, 1)
+                      <> ((rn - 2) * (%s - 1)) / GREATEST(total - 1, 1)
+                ORDER BY document_id ASC, rn ASC;
+                """,
+                (*where_param, per_doc, per_doc, per_doc),
+            )
+            rows = cur.fetchall()
+
+    return [
+        {
+            "document_id": row[0],
+            "filename": row[1],
+            "page_number": row[2],
+            "content": row[3],
+            "similarity": 1.0,
+            "match_type": "sampled",
+            "vector_rank": None,
+            "fts_rank": None,
+            "rrf_score": None,
+        }
+        for row in rows
+    ]
+
+
 # ---------------- Chat Sessions ----------------
 
 def create_chat_session(
