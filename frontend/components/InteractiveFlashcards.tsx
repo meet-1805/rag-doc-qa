@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -16,21 +16,114 @@ import {
 import { escapeCsvCell, linkifyCitations } from "../lib/study-parsers";
 import type { FlashcardItem } from "../lib/types";
 
+type SavedDeckState = {
+  deckOrder: number[];
+  masteredIds: number[];
+  reviewCount: number;
+  isComplete: boolean;
+};
+
+function computeDeckKey(cards: FlashcardItem[]): string {
+  const raw = cards.map((c) => `${c.number}:${c.front}`).join("|");
+  let hash = 5381;
+  for (let i = 0; i < raw.length; i++) {
+    hash = ((hash << 5) + hash + raw.charCodeAt(i)) >>> 0;
+  }
+  return `rag-flashcards-v1:${cards.length}:${hash.toString(36)}`;
+}
+
 export default function InteractiveFlashcards({
   cards,
+  storageKey,
   onJumpPage,
   onJumpDoc,
 }: {
   cards: FlashcardItem[];
+  storageKey?: string;
   onJumpPage: (page: number) => void;
   onJumpDoc: (filename: string, page: number) => void;
 }) {
+  const resolvedKey = useMemo(
+    () => storageKey || computeDeckKey(cards),
+    [storageKey, cards]
+  );
+
   const [deck, setDeck] = useState<FlashcardItem[]>(cards);
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [masteredIds, setMasteredIds] = useState<number[]>([]);
   const [reviewCount, setReviewCount] = useState(0);
   const [isComplete, setIsComplete] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+
+  // Restore saved progress on mount or when the deck changes.
+  useEffect(() => {
+    setHydrated(false);
+    try {
+      const raw = window.localStorage.getItem(resolvedKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<SavedDeckState>;
+        const byNumber = new Map(cards.map((c) => [c.number, c]));
+        const validMastered = Array.isArray(parsed.masteredIds)
+          ? parsed.masteredIds.filter((id) => byNumber.has(id))
+          : [];
+        const masteredSet = new Set(validMastered);
+
+        let restoredDeck: FlashcardItem[] = [];
+        if (Array.isArray(parsed.deckOrder) && parsed.deckOrder.length > 0) {
+          restoredDeck = parsed.deckOrder
+            .map((id) => byNumber.get(id))
+            .filter(
+              (c): c is FlashcardItem =>
+                c !== undefined && !masteredSet.has(c.number)
+            );
+        } else {
+          restoredDeck = cards.filter((c) => !masteredSet.has(c.number));
+        }
+
+        const done =
+          Boolean(parsed.isComplete) ||
+          (cards.length > 0 && restoredDeck.length === 0);
+
+        setMasteredIds(validMastered);
+        setReviewCount(
+          typeof parsed.reviewCount === "number" ? parsed.reviewCount : 0
+        );
+        setDeck(done ? [] : restoredDeck);
+        setIndex(0);
+        setFlipped(false);
+        setIsComplete(done);
+        setHydrated(true);
+        return;
+      }
+    } catch {
+      // Ignore malformed storage entries and start fresh.
+    }
+
+    setDeck(cards);
+    setIndex(0);
+    setFlipped(false);
+    setMasteredIds([]);
+    setReviewCount(0);
+    setIsComplete(false);
+    setHydrated(true);
+  }, [resolvedKey, cards]);
+
+  // Persist progress whenever study state changes.
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      const payload: SavedDeckState = {
+        deckOrder: deck.map((c) => c.number),
+        masteredIds,
+        reviewCount,
+        isComplete,
+      };
+      window.localStorage.setItem(resolvedKey, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota or private-browsing errors.
+    }
+  }, [hydrated, resolvedKey, deck, masteredIds, reviewCount, isComplete]);
 
   const current = deck[index];
   const masteredCount = masteredIds.length;
@@ -47,6 +140,7 @@ export default function InteractiveFlashcards({
 
     const remaining = deck.filter((_, i) => i !== index);
     if (remaining.length === 0) {
+      setDeck([]);
       setIsComplete(true);
       setFlipped(false);
       return;
@@ -131,6 +225,11 @@ export default function InteractiveFlashcards({
   }
 
   function handleReset() {
+    try {
+      window.localStorage.removeItem(resolvedKey);
+    } catch {
+      // Ignore storage errors.
+    }
     setDeck(cards);
     setIndex(0);
     setFlipped(false);
