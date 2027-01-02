@@ -1,3 +1,5 @@
+from collections import OrderedDict
+import hashlib
 import os
 import threading
 
@@ -9,6 +11,41 @@ _load_failed = False
 # 0.0 = pure Hybrid RRF, 1.0 = pure FlashRank, 0.45 = slightly favor Hybrid RRF.
 RERANK_WEIGHT = float(os.getenv("RERANK_WEIGHT", "0.45"))
 RERANK_RRF_K = int(os.getenv("RERANK_RRF_K", "20"))
+RERANK_MAX_CANDIDATES = int(os.getenv("RERANK_MAX_CANDIDATES", "12"))
+RERANK_CACHE_MAX_SIZE = int(os.getenv("RERANK_CACHE_MAX_SIZE", "512"))
+
+_rerank_cache: OrderedDict[str, list[dict]] = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def _make_cache_key(query: str, chunks: list[dict], top_k: int) -> str:
+    h = hashlib.sha256()
+    h.update(query.strip().lower().encode("utf-8"))
+    h.update(f"|{top_k}|{RERANK_WEIGHT}|{RERANK_RRF_K}|".encode("utf-8"))
+    for c in chunks:
+        ident = (
+            f"{c.get('document_id')}:{c.get('page_number')}:"
+            f"{(c.get('content') or '')[:120]}"
+        )
+        h.update(ident.encode("utf-8"))
+        h.update(b"|")
+    return h.hexdigest()
+
+
+def _cache_get(key: str) -> list[dict] | None:
+    with _cache_lock:
+        if key not in _rerank_cache:
+            return None
+        _rerank_cache.move_to_end(key)
+        return [dict(item) for item in _rerank_cache[key]]
+
+
+def _cache_set(key: str, value: list[dict]) -> None:
+    with _cache_lock:
+        _rerank_cache[key] = [dict(item) for item in value]
+        _rerank_cache.move_to_end(key)
+        if len(_rerank_cache) > RERANK_CACHE_MAX_SIZE:
+            _rerank_cache.popitem(last=False)
 
 
 def _get_ranker():
@@ -40,16 +77,23 @@ def rerank_chunks(query: str, chunks: list[dict], top_k: int) -> list[dict]:
     if not chunks or len(chunks) <= 1:
         return chunks[:top_k]
 
+    candidates = chunks[: max(top_k, RERANK_MAX_CANDIDATES)]
+
+    cache_key = _make_cache_key(query, candidates, top_k)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     ranker = _get_ranker()
     if ranker is None:
-        return chunks[:top_k]
+        return candidates[:top_k]
 
     try:
         from flashrank import RerankRequest
 
         passages = [
             {"id": idx, "text": (c.get("content") or "")[:2000]}
-            for idx, c in enumerate(chunks)
+            for idx, c in enumerate(candidates)
         ]
         request = RerankRequest(query=query, passages=passages)
         ranked = ranker.rerank(request)
@@ -63,9 +107,11 @@ def rerank_chunks(query: str, chunks: list[dict], top_k: int) -> list[dict]:
         w_rrf = 1.0 - w_fr
 
         fused: list[tuple[float, int, dict]] = []
-        for rrf_rank, chunk in enumerate(chunks, start=1):
+        for rrf_rank, chunk in enumerate(candidates, start=1):
             orig_idx = rrf_rank - 1
-            fr_rank, fr_score = flashrank_meta.get(orig_idx, (len(chunks) + 1, 0.0))
+            fr_rank, fr_score = flashrank_meta.get(
+                orig_idx, (len(candidates) + 1, 0.0)
+            )
 
             fused_score = (
                 w_rrf * (1.0 / (RERANK_RRF_K + rrf_rank))
@@ -78,7 +124,9 @@ def rerank_chunks(query: str, chunks: list[dict], top_k: int) -> list[dict]:
 
         # Sort by fused score descending; break ties in favor of original Hybrid RRF rank.
         fused.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return [item[2] for item in fused[:top_k]]
+        results = [item[2] for item in fused[:top_k]]
+        _cache_set(cache_key, results)
+        return results
     except Exception as e:
         print(f"[RERANKER] Rerank failed ({e}); using original order.")
-        return chunks[:top_k]
+        return candidates[:top_k]
