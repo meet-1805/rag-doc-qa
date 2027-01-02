@@ -32,8 +32,10 @@ import {
   PanelRightOpen,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   ScrollText,
+  Search,
   Send,
   Shuffle,
   Sparkles,
@@ -223,6 +225,18 @@ function formatUserMessage(text: string): string {
   if (flashcardsMatch) return `Flashcards — ${flashcardsMatch[1]}`;
 
   return text;
+}
+
+function detectStudyMode(text: string): string | undefined {
+  if (/^Create a concise Executive Summary across the active source/i.test(text))
+    return "summary";
+  if (/^Generate a 5-question multiple-choice quiz/i.test(text))
+    return "quiz";
+  if (/^Compare the following checked sources side by side:/i.test(text))
+    return "compare";
+  if (/^Using the provided excerpts from the active source/i.test(text))
+    return "flashcards";
+  return undefined;
 }
 
 function buildSearchTermFromQuote(text: string): string {
@@ -918,7 +932,7 @@ function AssistantMessageContent({
   return (
     <div className="space-y-2">
       {parsedQuiz && showRaw && (
-        <div className="flex justify-end mb-1 pr-14">
+        <div className="flex justify-end mb-1 pr-20">
           <button
             type="button"
             onClick={() => setShowRaw(false)}
@@ -931,7 +945,7 @@ function AssistantMessageContent({
       )}
 
       {parsedFlashcards && showRaw && (
-        <div className="flex justify-end mb-1 pr-14">
+        <div className="flex justify-end mb-1 pr-20">
           <button
             type="button"
             onClick={() => setShowRaw(false)}
@@ -943,7 +957,7 @@ function AssistantMessageContent({
         </div>
       )}
 
-      <div className="pr-14 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
+      <div className="pr-20 space-y-2 text-sm leading-relaxed wrap-break-word [&_h1]:font-semibold [&_h1]:text-base [&_h2]:font-semibold [&_h2]:text-sm [&_h3]:font-semibold [&_h3]:text-sm [&_h3]:mt-4 [&_h3]:text-zinc-950 dark:[&_h3]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_strong]:font-semibold [&_strong]:text-zinc-950 dark:[&_strong]:text-white [&_code]:rounded [&_code]:bg-zinc-100 dark:[&_code]:bg-zinc-800/90 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-xs [&_code]:text-blue-700 dark:[&_code]:text-blue-300 [&_p]:leading-relaxed [&_table]:w-full [&_table]:my-2 [&_table]:border-collapse [&_table]:text-xs [&_th]:border [&_th]:border-zinc-200 dark:[&_th]:border-zinc-800 [&_th]:bg-zinc-50 dark:[&_th]:bg-zinc-900/80 [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_td]:border [&_td]:border-zinc-200 dark:[&_td]:border-zinc-800 [&_td]:px-2.5 [&_td]:py-2 [&_td]:align-top">
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           components={{
@@ -1009,6 +1023,7 @@ export default function Home() {
 
   const [editingSessionId, setEditingSessionId] = useState<number | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
+  const [chatSearch, setChatSearch] = useState("");
   const [showAddSourceModal, setShowAddSourceModal] = useState(false);
 
   const [question, setQuestion] = useState("");
@@ -1051,6 +1066,12 @@ export default function Home() {
 
   const canChat = activeSearchSources.length > 0;
   const isBusy = isLoading || isStreaming;
+
+  const filteredSessions = useMemo(() => {
+    const q = chatSearch.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter((s) => s.title.toLowerCase().includes(q));
+  }, [sessions, chatSearch]);
 
   useEffect(() => {
     setIsDark(document.documentElement.classList.contains("dark"));
@@ -1198,6 +1219,22 @@ export default function Home() {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  }
+
+  function handleRegenerate(idx: number) {
+    if (isBusy || !canChat || !activeSessionId) return;
+    const prevUserMsg = idx > 0 ? messages[idx - 1] : null;
+    if (!prevUserMsg || prevUserMsg.role !== "user") return;
+
+    const promptToRetry = prevUserMsg.text;
+    const detectedMode = detectStudyMode(promptToRetry);
+
+    setMessagesBySession((prev) => ({
+      ...prev,
+      [activeSessionId]: (prev[activeSessionId] ?? []).slice(0, idx - 1),
+    }));
+
+    submitQuestion(promptToRetry, detectedMode);
   }
 
   async function createNewChat(
@@ -1964,9 +2001,34 @@ export default function Home() {
               Chats
             </span>
             <span className="rounded-full bg-zinc-100 dark:bg-zinc-800/80 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
-              {sessions.length}
+              {filteredSessions.length}
             </span>
           </div>
+
+          {sessions.length > 0 && (
+            <div className="px-3 pb-2">
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-zinc-400" />
+                <input
+                  type="text"
+                  value={chatSearch}
+                  onChange={(e) => setChatSearch(e.target.value)}
+                  placeholder="Search chats..."
+                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 pl-8 pr-7 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:border-blue-500 focus:outline-none"
+                />
+                {chatSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setChatSearch("")}
+                    aria-label="Clear search"
+                    className="absolute right-2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div
             className={`flex-1 overflow-y-auto px-3 pb-2 space-y-1 ${SCROLLBAR_CLASS}`}
@@ -1975,8 +2037,12 @@ export default function Home() {
               <p className="px-2 py-3 text-center text-[11px] text-zinc-500">
                 Click <strong>+ New Chat</strong> to start an isolated notebook.
               </p>
+            ) : filteredSessions.length === 0 ? (
+              <p className="px-2 py-3 text-center text-[11px] text-zinc-500">
+                No matching chats.
+              </p>
             ) : (
-              sessions.map((session) => {
+              filteredSessions.map((session) => {
                 const isActive = session.id === activeSessionId;
                 const isEditing = session.id === editingSessionId;
                 return (
@@ -2345,6 +2411,20 @@ export default function Home() {
                   ) : (
                     <div className="group relative max-w-[95%] sm:max-w-2xl flex-1 min-w-0 rounded-2xl rounded-tl-sm border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#121216] px-3.5 sm:px-4 py-3 sm:py-3.5 text-zinc-800 dark:text-zinc-200 shadow-xs overflow-x-auto">
                       <div className="absolute right-2 top-2 flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 transition z-10">
+                        {idx === messages.length - 1 &&
+                          idx > 0 &&
+                          messages[idx - 1]?.role === "user" &&
+                          !isBusy && (
+                            <button
+                              type="button"
+                              onClick={() => handleRegenerate(idx)}
+                              title="Regenerate response"
+                              aria-label="Regenerate response"
+                              className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition cursor-pointer"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => handleDownloadMarkdown(msg, idx)}
@@ -2587,9 +2667,26 @@ export default function Home() {
           <div className="h-14 shrink-0 border-b border-zinc-200 dark:border-zinc-800/80 px-4 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200 truncate">
-                {viewerDoc.filename}
-              </span>
+              {attachedSources.length > 1 ? (
+                <select
+                  value={viewerDoc.id}
+                  onChange={(e) =>
+                    jumpToPage(1, Number(e.target.value), null)
+                  }
+                  aria-label="Switch active document"
+                  className="max-w-44 sm:max-w-60 truncate rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:border-blue-500 focus:outline-none cursor-pointer"
+                >
+                  {attachedSources.map((doc) => (
+                    <option key={doc.id} value={doc.id}>
+                      {doc.filename}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                  {viewerDoc.filename}
+                </span>
+              )}
               <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:text-zinc-400 shrink-0">
                 Page {pdfPage}
               </span>
